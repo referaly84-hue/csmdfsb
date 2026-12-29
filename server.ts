@@ -685,6 +685,7 @@ app.use((req, res, next) => {
 
 app.use(compression({
   threshold: 1024,
+  level: 2,
   filter: (req, res) => {
     if (req.path.startsWith("/api/live/")) return false;
     return compression.filter(req, res);
@@ -713,6 +714,9 @@ const GUEST_COOKIE_NAME = "vrpl_gid";
 const GUEST_ID_RE = /^u_[a-f0-9]{24}$/;
 const EPHEMERAL_GUEST_SECRET = crypto3.randomBytes(32).toString("hex");
 
+let _cachedGuestSecretBase = "";
+let _cachedGuestSecretVal = "";
+
 function getGuestCookieSecret(): string {
   const base = String(
     process.env.GUEST_COOKIE_SECRET ||
@@ -721,7 +725,11 @@ function getGuestCookieSecret(): string {
     ""
   ).trim();
   if (base) {
-    return crypto3.createHmac("sha256", base).update("vrpl_gid_v1").digest("hex");
+    if (base !== _cachedGuestSecretBase || !_cachedGuestSecretVal) {
+      _cachedGuestSecretBase = base;
+      _cachedGuestSecretVal = crypto3.createHmac("sha256", base).update("vrpl_gid_v1").digest("hex");
+    }
+    return _cachedGuestSecretVal;
   }
   return EPHEMERAL_GUEST_SECRET;
 }
@@ -850,7 +858,7 @@ app.use("/api", (req: any, res, next) => {
       __srvCtx?.tgToken?.()
     );
   }
-  if (!req.path.startsWith("/live/") && req.path !== "/client-error") {
+  if (!req.path.startsWith("/live/") && req.path !== "/client-error" && req.path !== "/health") {
     const existingGuest = verifySignedGuestCookie(readCookieValue(req.headers?.cookie, GUEST_COOKIE_NAME));
     if (existingGuest) {
       req.__guestId = existingGuest;
@@ -962,7 +970,7 @@ function safeCodeEquals(a: any, b: any): boolean {
 (serverCtx as any).safeCodeEquals = safeCodeEquals;
 
 app.use(async (req, res, next) => {
-  if (req.path === "/api/login" || req.path === "/api/logout") {
+  if (req.path === "/api/health" || req.path === "/api/login" || req.path === "/api/logout") {
     req.me = null;
     return next();
   }

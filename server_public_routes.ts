@@ -57,6 +57,7 @@ let _stateFullMemo: { key: string; at: number; data: Record<string, any> } | nul
 const _fixturesJsonCache = makeJsonCache(36);
 const _tableJsonCache = makeJsonCache(20);
 const _regsJsonCache = makeJsonCache(8);
+const _stateLiteJsonCache = makeJsonCache(6);
 
 __srvCtx.app.get("/api/state", (req: any, res: any) => {
   const now = Date.now();
@@ -77,13 +78,37 @@ __srvCtx.app.get("/api/state", (req: any, res: any) => {
   const allFixtures = Array.isArray(__srvCtx.db.fixtures) ? __srvCtx.db.fixtures : [];
   let liveRaw: any[] | null = null;
   let liveSig = "";
+  let doneCnt = 0;
+  let liveCnt = 0;
   for (let i = 0; i < allFixtures.length; i++) {
     const f = allFixtures[i];
-    if (f && f.status === "live" && __srvCtx.canViewFixture(req.me, f)) {
-      if (!liveRaw) liveRaw = [];
-      liveRaw.push(f);
-      liveSig += `${f.id}:${f.hg ?? ""}-${f.ag ?? ""};`;
+    const st = f?.status;
+    if (st === "done") doneCnt++;
+    else if (st === "live") {
+      liveCnt++;
+      if (__srvCtx.canViewFixture(req.me, f)) {
+        if (!liveRaw) liveRaw = [];
+        liveRaw.push(f);
+        liveSig += `${f.id}:${f.hg ?? ""}-${f.ag ?? ""};`;
+      }
     }
+  }
+  const seasonForMeta = __srvCtx.S();
+  const timeMode = __srvCtx.db.settings.timeMode || "game";
+  const autoFlag = !!__srvCtx.db.settings.auto;
+  const ld = __srvCtx.db.liveDraw;
+  const ldActive = !!ld?.active;
+  const ldTournament = ld?.tournament || "cup_rpl";
+  const ldStage = ld?.stage || "warmup";
+  const ldStep = ld?.step || 0;
+  const ldWarmup = ld?.warmupStep || 0;
+  const ldStartedAt = ld?.startedAt || null;
+  const matchTvLive = __srvCtx.matchTvCtrl ? __srvCtx.matchTvCtrl.getLiveStateSummary() : { active: false, hasEpisode: false };
+  const isAnonGuestLite = isLite && !req.me && !req.query?.teamId;
+  if (isAnonGuestLite) {
+    const liteKey = `${__srvCtx.APP_VERSION}|${seasonForMeta}|${__srvCtx.db._savedAt || 0}|${allFixtures.length}|${doneCnt}|${liveCnt}|${liveSig}|${timeMode}|${autoFlag ? 1 : 0}|${ldActive ? 1 : 0}:${ldTournament}:${ldStage}:${ldStep}:${ldWarmup}:${ldStartedAt || ""}|${matchTvLive?.active ? 1 : 0}:${matchTvLive?.hasEpisode ? 1 : 0}:${matchTvLive?.episodeId || ""}:${matchTvLive?.phase || ""}`;
+    const liteHit = _stateLiteJsonCache.get(liteKey, 1500);
+    if (liteHit) return sendCachedJson(req, res, liteHit);
   }
   let liveItems: any[] = [];
   if (liveRaw && liveRaw.length > 0) {
@@ -96,14 +121,6 @@ __srvCtx.app.get("/api/state", (req: any, res: any) => {
       liveItems = liveRaw.map((f) => __srvCtx.pubFx(f, true, motMap));
       _stateLiveMemo = { key: liveKey, at: now, items: liveItems };
     }
-  }
-  const seasonForMeta = __srvCtx.S();
-  let doneCnt = 0;
-  let liveCnt = 0;
-  for (let i = 0; i < allFixtures.length; i++) {
-    const st = allFixtures[i]?.status;
-    if (st === "done") doneCnt++;
-    else if (st === "live") liveCnt++;
   }
   const metaKey = `${seasonForMeta}:${__srvCtx.db._savedAt || 0}:${allFixtures.length}:${doneCnt}:${liveCnt}`;
   let stateMeta = _stateMetaMemo && _stateMetaMemo.key === metaKey && now - _stateMetaMemo.at < 1500 ? _stateMetaMemo : null;
@@ -121,8 +138,8 @@ __srvCtx.app.get("/api/state", (req: any, res: any) => {
     version: __srvCtx.APP_VERSION,
     season: seasonForMeta,
     gameDate: stateMeta.gameDate,
-    timeMode: __srvCtx.db.settings.timeMode || "game",
-    auto: !!__srvCtx.db.settings.auto,
+    timeMode,
+    auto: autoFlag,
     seasonBreak: stateMeta.seasonBreak,
     transferWindow: stateMeta.transferWindow,
     me: req.me ? {
@@ -135,16 +152,20 @@ __srvCtx.app.get("/api/state", (req: any, res: any) => {
     clubMatchLocks: __srvCtx.getClubMatchLocksForState(req),
     live: liveItems,
     liveDraw: {
-      active: !!__srvCtx.db.liveDraw?.active,
-      tournament: __srvCtx.db.liveDraw?.tournament || "cup_rpl",
-      stage: __srvCtx.db.liveDraw?.stage || "warmup",
-      step: __srvCtx.db.liveDraw?.step || 0,
-      warmupStep: __srvCtx.db.liveDraw?.warmupStep || 0,
-      startedAt: __srvCtx.db.liveDraw?.startedAt || null
+      active: ldActive,
+      tournament: ldTournament,
+      stage: ldStage,
+      step: ldStep,
+      warmupStep: ldWarmup,
+      startedAt: ldStartedAt
     },
-    matchTvLive: __srvCtx.matchTvCtrl ? __srvCtx.matchTvCtrl.getLiveStateSummary() : { active: false, hasEpisode: false },
+    matchTvLive,
   };
   if (isLite) {
+    if (isAnonGuestLite) {
+      const liteKey = `${__srvCtx.APP_VERSION}|${seasonForMeta}|${__srvCtx.db._savedAt || 0}|${allFixtures.length}|${doneCnt}|${liveCnt}|${liveSig}|${timeMode}|${autoFlag ? 1 : 0}|${ldActive ? 1 : 0}:${ldTournament}:${ldStage}:${ldStep}:${ldWarmup}:${ldStartedAt || ""}|${matchTvLive?.active ? 1 : 0}:${matchTvLive?.hasEpisode ? 1 : 0}:${matchTvLive?.episodeId || ""}:${matchTvLive?.phase || ""}`;
+      return sendCachedJson(req, res, _stateLiteJsonCache.set(liteKey, payload, liveCnt > 0));
+    }
     return res.json(payload);
   }
   const season = __srvCtx.S();
@@ -199,7 +220,7 @@ __srvCtx.app.get("/api/table/:comp", (req: any, res: any) => {
   const comp = String(req.params.comp || "");
   const season = __srvCtx.S();
   const hasLive = Array.isArray(__srvCtx.db.fixtures) && __srvCtx.db.fixtures.some((f: any) => f && f.status === "live" && f.comp === comp);
-  const ttl = hasLive ? 2000 : 20000;
+  const ttl = hasLive ? 2000 : 120000;
   const key = `${season}:${__srvCtx.db._savedAt || 0}:${comp}`;
   const hit = _tableJsonCache.get(key, ttl);
   if (hit) return sendCachedJson(req, res, hit);
@@ -249,7 +270,7 @@ __srvCtx.app.get("/api/fixtures", (req: any, res: any) => {
   const qRound = req.query.round !== undefined ? String(req.query.round).trim() : "";
   const allFx = Array.isArray(__srvCtx.db.fixtures) ? __srvCtx.db.fixtures : [];
   const hasLive = allFx.some((f: any) => f && f.status === "live");
-  const ttl = hasLive ? 1500 : 20000;
+  const ttl = hasLive ? 1500 : 120000;
   const cacheKey = `${season}|${__srvCtx.db._savedAt || 0}|${allFx.length}|${viewerScope}|${qComp}|${qComps}|${incTeam}|${qTeam}|${qStatus}|${qRound}|${compact ? 1 : 0}|${includeCommentator ? 1 : 0}|${withWeather ? 1 : 0}`;
   const hit = _fixturesJsonCache.get(cacheKey, ttl);
   if (hit) return sendCachedJson(req, res, hit);

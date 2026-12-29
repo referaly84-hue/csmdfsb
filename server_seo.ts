@@ -704,16 +704,15 @@ interface SpaRouteMeta {
 function resolveSpaRouteMeta(ctx: SeoServerContext, req: Request): SpaRouteMeta {
   const rawPath = String(req.path || "/").split("?")[0] || "/";
   const cleanPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, "") : "/";
+  if (cleanPath === "/" || cleanPath === "/index.html") {
+    return { canonicalPath: "/" };
+  }
   const baseUrl = resolveSiteUrl(ctx, req);
   const stats = getStatsSnapshot(ctx);
   const parts = cleanPath.split("/").filter(Boolean);
   const seg0 = (parts[0] || "").toLowerCase();
   const seg1 = parts[1] ? decodeURIComponent(parts[1]) : "";
   const seg2 = parts[2] ? decodeURIComponent(parts[2]) : "";
-
-  if (cleanPath === "/" || cleanPath === "/index.html") {
-    return { canonicalPath: "/" };
-  }
 
   if (seg0 === "match" && seg1) {
     const f = stats.fixtures.find((x: any) => x && String(x.id) === seg1);
@@ -2130,7 +2129,33 @@ ${body}
   const TEMPLATE_STAT_TTL_MS = 5_000;
   const ROOT_CACHE_MAX_ENTRIES = 16;
   const templateCache = new Map<string, { raw: string; mtimeMs: number; checkedAt: number }>();
-  const rootHtmlCache = new Map<string, { rawHtml: string; mtimeMs: number; builtAt: number }>();
+  const rootHtmlCache = new Map<string, { rawHtml: string; nonceParts: string[]; mtimeMs: number; builtAt: number }>();
+  const splitForCspNonce = (html: string): string[] => {
+    const parts: string[] = [];
+    let lastIdx = 0;
+    const re = /<script\b([^>]*)>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html)) !== null) {
+      const attrs = m[1] || "";
+      if (/\bnonce\s*=/i.test(attrs) || /\btype\s*=\s*["']application\/ld\+json["']/i.test(attrs)) {
+        continue;
+      }
+      const insertAt = m.index + 7; // right after "<script"
+      parts.push(html.slice(lastIdx, insertAt) + ' nonce="');
+      lastIdx = insertAt;
+    }
+    parts.push(html.slice(lastIdx));
+    return parts;
+  };
+  const renderWithNonceParts = (parts: string[], rawHtml: string, req: Request): string => {
+    const nonce = String((req as any)?.__cspNonce || (req as any)?.res?.locals?.cspNonce || "");
+    if (!nonce || parts.length <= 1) return rawHtml;
+    let out = parts[0];
+    for (let i = 1; i < parts.length; i++) {
+      out += nonce + '"' + parts[i];
+    }
+    return out;
+  };
 
   const pickTemplatePath = (): string | null => {
     const now = Date.now();
@@ -2173,7 +2198,7 @@ ${body}
       let entry = skipCache ? undefined : rootHtmlCache.get(cacheKey);
       if (!entry || entry.mtimeMs !== tpl.mtimeMs || now - entry.builtAt >= ROOT_CACHE_TTL_MS) {
         const enhanced = injectIntoIndexHtml(tpl.raw, ctx, req, routeMeta);
-        entry = { rawHtml: enhanced, mtimeMs: tpl.mtimeMs, builtAt: now };
+        entry = { rawHtml: enhanced, nonceParts: splitForCspNonce(enhanced), mtimeMs: tpl.mtimeMs, builtAt: now };
         if (!skipCache) {
           if (rootHtmlCache.size >= ROOT_CACHE_MAX_ENTRIES && !rootHtmlCache.has(cacheKey)) {
             const oldestKey = rootHtmlCache.keys().next().value;
@@ -2183,7 +2208,7 @@ ${body}
         }
       }
 
-      const finalHtml = applyHtmlCspNonce(entry.rawHtml, req);
+      const finalHtml = renderWithNonceParts(entry.nonceParts, entry.rawHtml, req);
       const htmlBuf = Buffer.from(finalHtml, "utf8");
       const acceptEncoding = String(req.headers["accept-encoding"] || "");
       const useGzip = /\bgzip\b/i.test(acceptEncoding);
@@ -2203,7 +2228,7 @@ ${body}
       if (!useGzip) {
         return finish(htmlBuf);
       }
-      return zlib.gzip(htmlBuf, { level: 4 }, (gzErr, gzBuf) => {
+      return zlib.gzip(htmlBuf, { level: 1 }, (gzErr, gzBuf) => {
         if (gzErr || !gzBuf) {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
