@@ -1166,12 +1166,27 @@ async function loadRefereeMatchSummaries(ids: string[], forceRefresh = false): P
   if (!needLoad.length) return { map, stale: false };
 
   let stale = false;
+  const loadStart = Date.now();
+  const LOAD_BUDGET_MS = 6000;
   if (__srvCtx.pgActive && typeof __srvCtx.pgLoadMatchesRefereeSummary === "function") {
     const BATCH = 40;
     for (let i = 0; i < needLoad.length; i += BATCH) {
+      const remaining = LOAD_BUDGET_MS - (Date.now() - loadStart);
+      if (remaining <= 0) {
+        stale = true;
+        console.warn("[referees] pgLoadMatchesRefereeSummary budget exceeded, returning cached/stale stats");
+        break;
+      }
       const chunk = needLoad.slice(i, i + BATCH);
+      let budgetTimer: any = null;
       try {
-        const loaded = await __srvCtx.pgLoadMatchesRefereeSummary(chunk);
+        const loaded = await Promise.race([
+          __srvCtx.pgLoadMatchesRefereeSummary(chunk),
+          new Promise<never>((_, reject) => {
+            budgetTimer = setTimeout(() => reject(new Error("referee summary budget timeout")), Math.max(500, remaining));
+            if (typeof budgetTimer?.unref === "function") budgetTimer.unref();
+          })
+        ]);
         for (const fid of chunk) {
           const raw = loaded?.get ? loaded.get(fid) : null;
           if (raw) {
@@ -1186,6 +1201,8 @@ async function loadRefereeMatchSummaries(ids: string[], forceRefresh = false): P
         stale = true;
         console.warn("[referees] pgLoadMatchesRefereeSummary timeout/error:", err?.message || err);
         break;
+      } finally {
+        if (budgetTimer) clearTimeout(budgetTimer);
       }
     }
   } else if (typeof __srvCtx.forEachMatchByIds === "function") {
@@ -1223,6 +1240,12 @@ function sortRefereesList(rawList: any[]) {
   return [...(Array.isArray(rawList) ? rawList : [])]
     .filter((r) => r && typeof r === "object")
     .sort((a, b) => (Number(b.rating) || 0) - (Number(a.rating) || 0) || (Number(b.matches) || 0) - (Number(a.matches) || 0) || getRefereeSeedRating(b) - getRefereeSeedRating(a));
+}
+
+function serializeRefereeListItem(r: any) {
+  if (!r || typeof r !== "object") return r;
+  const { ratingHistory: _rh, varRatingHistory: _vrh, ...rest } = r;
+  return rest;
 }
 
 function reconcileRefereeStats(matchLookup?: (fid: string) => any) {
@@ -1699,7 +1722,7 @@ function serializeCommentatorsList() {
 __srvCtx.app.get("/api/admin/referees", __srvCtx.admin, async (req, res) => {
   if (req.query.light === "1") {
     return res.json({
-      referees: sortRefereesList(__srvCtx.db.referees || []),
+      referees: sortRefereesList(__srvCtx.db.referees || []).map(serializeRefereeListItem),
       assistants: __srvCtx.db.assistants || [],
       light: true
     });
@@ -1730,7 +1753,7 @@ __srvCtx.app.get("/api/admin/referees", __srvCtx.admin, async (req, res) => {
     }
   }
   res.json({
-    referees: sortRefereesList(__srvCtx.db.referees || []),
+    referees: sortRefereesList(__srvCtx.db.referees || []).map(serializeRefereeListItem),
     assistants: __srvCtx.db.assistants || [],
     staleStats: stale || undefined,
     aiStatus: {

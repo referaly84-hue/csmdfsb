@@ -821,16 +821,81 @@ function fixtureSupportsVar(f: any) {
   return false;
 }
 
-function getTeamPowerScore(tid: any) {
-  const t = (__srvCtx.db?.teams || []).find((x: any) => x.id === tid);
+var _powerTierMemo: {
+  key: string;
+  at: number;
+  teamById: Map<string, any>;
+  powerByTeam: Map<string, number>;
+  tableRowByComp: Map<string, Map<string, any>>;
+  derbyPairs: Set<string>;
+  rankByComp: Map<string, { topIds: Set<string>; bottomIds: Set<string>; topCut: number; botCut: number }>;
+} | null = null;
+
+function getPowerTierSnapshot() {
+  const db = __srvCtx.db;
+  const teams = Array.isArray(db?.teams) ? db.teams : [];
+  const fixtures = Array.isArray(db?.fixtures) ? db.fixtures : [];
+  const derbies = Array.isArray(db?.derbies) ? db.derbies : [];
+  let doneCount = 0;
+  for (let i = 0; i < fixtures.length; i++) {
+    if (fixtures[i]?.status === "done") doneCount++;
+  }
+  let budgetSum = 0;
+  for (let i = 0; i < teams.length; i++) {
+    budgetSum += Number(teams[i]?.budget || 0);
+  }
+  const key = `${S()}:${db?._savedAt || 0}:${fixtures.length}:${doneCount}:${teams.length}:${derbies.length}:${budgetSum}`;
+  const now = Date.now();
+  if (_powerTierMemo && _powerTierMemo.key === key && now - _powerTierMemo.at < 5000) {
+    return _powerTierMemo;
+  }
+  const teamById = new Map<string, any>();
+  for (let i = 0; i < teams.length; i++) {
+    const t = teams[i];
+    if (t?.id) teamById.set(t.id, t);
+  }
+  const derbyPairs = new Set<string>();
+  for (let i = 0; i < derbies.length; i++) {
+    const d = derbies[i];
+    if (!d?.a || !d?.b) continue;
+    derbyPairs.add(d.a < d.b ? `${d.a}|${d.b}` : `${d.b}|${d.a}`);
+  }
+  _powerTierMemo = {
+    key,
+    at: now,
+    teamById,
+    powerByTeam: new Map<string, number>(),
+    tableRowByComp: new Map<string, Map<string, any>>(),
+    derbyPairs,
+    rankByComp: new Map()
+  };
+  return _powerTierMemo;
+}
+
+function getTeamPowerScoreWithSnap(tid: any, snap: ReturnType<typeof getPowerTierSnapshot>): number {
+  if (tid != null && snap.powerByTeam.has(tid)) {
+    return snap.powerByTeam.get(tid)!;
+  }
+  const t = snap.teamById.get(tid);
   const comp = String(t?.comp || "rpl").toLowerCase();
   const base = comp === "rpl" ? 75 : comp === "fnl" ? 69 : comp === "2la_gold" ? 65 : comp === "2la_silver" ? 63 : comp.startsWith("2lb") ? 59 : comp.startsWith("media") ? 64 : 68;
   const budgetMln = Math.max(0.5, Number(t?.budget || 3e6) / 1e6);
   const budgetEdge = clamp(Math.log10(budgetMln / 6) * 2.4, -2.5, 3.5);
   let formEdge = 0;
   try {
-    const rows = table(comp);
-    const row = Array.isArray(rows) ? rows.find((r) => r.id === tid) : null;
+    let rowMap = snap.tableRowByComp.get(comp);
+    if (!rowMap) {
+      rowMap = new Map<string, any>();
+      const rows = table(comp);
+      if (Array.isArray(rows)) {
+        for (let i = 0; i < rows.length; i++) {
+          const r = rows[i];
+          if (r?.id) rowMap.set(r.id, r);
+        }
+      }
+      snap.tableRowByComp.set(comp, rowMap);
+    }
+    const row = rowMap.get(tid);
     if (row && row.p >= 1) {
       const ppg = row.pts / Math.max(1, row.p);
       const gdpm = (row.gf - row.ga) / Math.max(1, row.p);
@@ -838,26 +903,42 @@ function getTeamPowerScore(tid: any) {
     }
   } catch {
   }
-  return +(base + budgetEdge + formEdge).toFixed(2);
+  const score = +(base + budgetEdge + formEdge).toFixed(2);
+  if (tid != null) snap.powerByTeam.set(tid, score);
+  return score;
+}
+
+function getTeamPowerScore(tid: any) {
+  return getTeamPowerScoreWithSnap(tid, getPowerTierSnapshot());
 }
 
 function classifyMatchTier(f: any) {
   if (!f) return { tier: "mid", label: "Обычный матч", reason: "Стандартный матч" };
-  const isDerby = (__srvCtx.db?.derbies || []).some((x: any) => (x.a === f.home && x.b === f.away) || (x.a === f.away && x.b === f.home));
+  const snap = getPowerTierSnapshot();
+  const dk = f.home && f.away ? (f.home < f.away ? `${f.home}|${f.away}` : `${f.away}|${f.home}`) : "";
+  const isDerby = dk ? snap.derbyPairs.has(dk) : false;
   const isCupDecisive = f.comp === "cup" && (f.cupStage === "final" || f.cupStage === "semi" || f.cupStage === "quarter" || /финал|полуфинал|1\/2|1\/4/i.test(f.label || ""));
   const leagueComp = f.comp === "fnl" ? "fnl" : "rpl";
-  const leagueTeams = (__srvCtx.db?.teams || []).filter((t: any) => t.comp === leagueComp);
-  const pool = leagueTeams.length >= 6 ? leagueTeams : (__srvCtx.db?.teams || []);
-  const ranked = [...pool].map((t) => ({ id: t.id, pow: getTeamPowerScore(t.id) })).sort((a, b) => b.pow - a.pow);
-  const topCount = Math.max(4, Math.min(6, Math.floor(ranked.length * 0.375) || 6));
-  const botCount = Math.max(4, Math.min(6, Math.floor(ranked.length * 0.375) || 6));
-  const topIds = new Set(ranked.slice(0, topCount).map((x) => x.id));
-  const bottomIds = new Set(ranked.slice(-botCount).map((x) => x.id));
-  const pH = getTeamPowerScore(f.home);
-  const pA = getTeamPowerScore(f.away);
+  let rankInfo = snap.rankByComp.get(leagueComp);
+  if (!rankInfo) {
+    const allTeams = __srvCtx.db?.teams || [];
+    const leagueTeams = allTeams.filter((t: any) => t.comp === leagueComp);
+    const pool = leagueTeams.length >= 6 ? leagueTeams : allTeams;
+    const ranked = pool.map((t: any) => ({ id: t.id, pow: getTeamPowerScoreWithSnap(t.id, snap) })).sort((a: any, b: any) => b.pow - a.pow);
+    const topCount = Math.max(4, Math.min(6, Math.floor(ranked.length * 0.375) || 6));
+    const botCount = Math.max(4, Math.min(6, Math.floor(ranked.length * 0.375) || 6));
+    rankInfo = {
+      topIds: new Set(ranked.slice(0, topCount).map((x: any) => x.id)),
+      bottomIds: new Set(ranked.slice(-botCount).map((x: any) => x.id)),
+      topCut: ranked[Math.max(0, topCount - 1)]?.pow ?? 74,
+      botCut: ranked[Math.max(0, ranked.length - botCount)]?.pow ?? 70
+    };
+    snap.rankByComp.set(leagueComp, rankInfo);
+  }
+  const { topIds, bottomIds, topCut, botCut } = rankInfo;
+  const pH = getTeamPowerScoreWithSnap(f.home, snap);
+  const pA = getTeamPowerScoreWithSnap(f.away, snap);
   const avgPow = (pH + pA) / 2;
-  const topCut = ranked[Math.max(0, topCount - 1)]?.pow ?? 74;
-  const botCut = ranked[Math.max(0, ranked.length - botCount)]?.pow ?? 70;
   if (isDerby) {
     return { tier: "top", label: "Топовый матч", reason: "Принципиальное дерби", avgPower: +avgPow.toFixed(1) };
   }
