@@ -2126,7 +2126,7 @@ ${body}
     tgChatUrl: TG_CHAT_URL,
   });
 
-  const ROOT_CACHE_TTL_MS = 15_000;
+  const ROOT_CACHE_TTL_MS = 60_000;
   const TEMPLATE_STAT_TTL_MS = 5_000;
   const ROOT_CACHE_MAX_ENTRIES = 16;
   const templateCache = new Map<string, { raw: string; mtimeMs: number; checkedAt: number }>();
@@ -2187,19 +2187,31 @@ ${body}
       const htmlBuf = Buffer.from(finalHtml, "utf8");
       const acceptEncoding = String(req.headers["accept-encoding"] || "");
       const useGzip = /\bgzip\b/i.test(acceptEncoding);
-      const payload = useGzip ? zlib.gzipSync(htmlBuf, { level: 6 }) : htmlBuf;
-
-      res.setHeader("Content-Type", "text/html; charset=utf-8");
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-      res.setHeader("Vary", "Accept-Encoding");
-      if (useGzip) {
-        res.setHeader("Content-Encoding", "gzip");
+      const finish = (payload: Buffer) => {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+        res.setHeader("Vary", "Accept-Encoding");
+        if (useGzip) {
+          res.setHeader("Content-Encoding", "gzip");
+        }
+        res.setHeader("Content-Length", String(payload.length));
+        if (req.method === "HEAD") {
+          return res.status(200).end();
+        }
+        return res.status(200).end(payload);
+      };
+      if (!useGzip) {
+        return finish(htmlBuf);
       }
-      res.setHeader("Content-Length", String(payload.length));
-      if (req.method === "HEAD") {
-        return res.status(200).end();
-      }
-      return res.status(200).end(payload);
+      return zlib.gzip(htmlBuf, { level: 4 }, (gzErr, gzBuf) => {
+        if (gzErr || !gzBuf) {
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+          res.setHeader("Content-Length", String(htmlBuf.length));
+          return res.status(200).end(req.method === "HEAD" ? undefined : htmlBuf);
+        }
+        return finish(gzBuf);
+      });
     } catch (err) {
       console.error("[SEO / inject error]", err);
       return next();

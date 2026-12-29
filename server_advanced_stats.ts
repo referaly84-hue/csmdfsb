@@ -134,6 +134,7 @@ const STATS_SUMMARY_MAX = 800;
 const statsMatchSummaryCache = new Map<string, { at: number; data: any }>();
 const RECORDS_RESP_TTL_MS = 30_000;
 const recordsResponseCache = new Map<string, { at: number; data: any }>();
+const recordsInFlight = new Map<string, Promise<any>>();
 
 function compactMatchForStats(m: any) {
   if (!m || typeof m !== "object") return null;
@@ -1706,6 +1707,12 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
       if (cachedResp && Date.now() - cachedResp.at < RECORDS_RESP_TTL_MS) {
         return res.json(cachedResp.data);
       }
+      const pending = recordsInFlight.get(respCacheKey);
+      if (pending) {
+        const sharedPayload = await pending;
+        return res.json(sharedPayload);
+      }
+      const computeTask = (async () => {
 
       let biggestWin: any = null;
       let highestScoringMatch: any = null;
@@ -2058,7 +2065,15 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
         if (oldestKey !== undefined) recordsResponseCache.delete(oldestKey);
       }
       recordsResponseCache.set(respCacheKey, { at: Date.now(), data: payload });
-      res.json(payload);
+      return payload;
+      })();
+      recordsInFlight.set(respCacheKey, computeTask);
+      try {
+        const payload = await computeTask;
+        res.json(payload);
+      } finally {
+        recordsInFlight.delete(respCacheKey);
+      }
     } catch (err: any) {
       console.error("[GET /api/stats/records]", err);
       return ctx.fail(res, err?.message || "Ошибка загрузки Книги рекордов", 500);

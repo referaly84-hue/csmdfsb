@@ -52,6 +52,7 @@ function sendCachedJson(req: any, res: any, entry: CachedJsonEntry) {
 export function registerPublicRoutesModule(app: Express, __srvCtx: any) {
 
 let _stateLiveMemo: { key: string; at: number; items: any[] } | null = null;
+let _stateMetaMemo: { key: string; at: number; gameDate: string; seasonBreak: any; transferWindow: any } | null = null;
 let _stateFullMemo: { key: string; at: number; data: Record<string, any> } | null = null;
 const _fixturesJsonCache = makeJsonCache(36);
 const _tableJsonCache = makeJsonCache(20);
@@ -96,14 +97,34 @@ __srvCtx.app.get("/api/state", (req: any, res: any) => {
       _stateLiveMemo = { key: liveKey, at: now, items: liveItems };
     }
   }
+  const seasonForMeta = __srvCtx.S();
+  let doneCnt = 0;
+  let liveCnt = 0;
+  for (let i = 0; i < allFixtures.length; i++) {
+    const st = allFixtures[i]?.status;
+    if (st === "done") doneCnt++;
+    else if (st === "live") liveCnt++;
+  }
+  const metaKey = `${seasonForMeta}:${__srvCtx.db._savedAt || 0}:${allFixtures.length}:${doneCnt}:${liveCnt}`;
+  let stateMeta = _stateMetaMemo && _stateMetaMemo.key === metaKey && now - _stateMetaMemo.at < 1500 ? _stateMetaMemo : null;
+  if (!stateMeta) {
+    stateMeta = {
+      key: metaKey,
+      at: now,
+      gameDate: __srvCtx.getCurrentGameDate(),
+      seasonBreak: __srvCtx.getSeasonBreakState(),
+      transferWindow: __srvCtx.getTransferWindowState(),
+    };
+    _stateMetaMemo = stateMeta;
+  }
   const payload: any = {
     version: __srvCtx.APP_VERSION,
-    season: __srvCtx.S(),
-    gameDate: __srvCtx.getCurrentGameDate(),
+    season: seasonForMeta,
+    gameDate: stateMeta.gameDate,
     timeMode: __srvCtx.db.settings.timeMode || "game",
     auto: !!__srvCtx.db.settings.auto,
-    seasonBreak: __srvCtx.getSeasonBreakState(),
-    transferWindow: __srvCtx.getTransferWindowState(),
+    seasonBreak: stateMeta.seasonBreak,
+    transferWindow: stateMeta.transferWindow,
     me: req.me ? {
       role: req.me.role,
       teamId: req.me.teamId || null,
