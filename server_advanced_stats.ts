@@ -16,6 +16,7 @@ export interface AdvancedStatsServerContext {
   canViewFixture: (me: any, f: any) => boolean;
   ensureMatches: (ids: string[]) => Promise<void>;
   getMatch: (id: string) => any;
+  loadMatchesStatsSummary?: (ids: string[]) => Promise<Map<string, any> | null>;
   findStadiumForTeam: (tid: string) => any;
   findStadiumById: (sid: string) => any;
   resolveFixtureStadiumId: (f: any) => string;
@@ -125,6 +126,123 @@ async function processMatchesInChunks(
       cb(f, mObj);
     }
   }
+}
+
+const STATS_EVENT_TYPES = new Set(["goal", "own_goal", "fulltime", "sub", "red"]);
+const STATS_SUMMARY_TTL_MS = 60_000;
+const STATS_SUMMARY_MAX = 800;
+const statsMatchSummaryCache = new Map<string, { at: number; data: any }>();
+const RECORDS_RESP_TTL_MS = 30_000;
+const recordsResponseCache = new Map<string, { at: number; data: any }>();
+
+function compactMatchForStats(m: any) {
+  if (!m || typeof m !== "object") return null;
+  const rawEvents = Array.isArray(m.events) ? m.events : [];
+  const events: any[] = [];
+  for (const ev of rawEvents) {
+    if (!ev || typeof ev !== "object") continue;
+    if (STATS_EVENT_TYPES.has(String(ev.type || ""))) {
+      events.push({
+        type: ev.type,
+        ...(ev.min !== undefined ? { min: ev.min } : {}),
+        ...(ev.sec !== undefined ? { sec: ev.sec } : {}),
+        ...(ev.team !== undefined ? { team: ev.team } : {}),
+        ...(ev.pids !== undefined ? { pids: ev.pids } : {}),
+        ...(ev.players !== undefined ? { players: ev.players } : {}),
+        ...(ev.benchCard !== undefined ? { benchCard: ev.benchCard } : {}),
+      });
+    }
+  }
+  return {
+    events,
+    ctx: {
+      pidTeam: m.ctx?.pidTeam && typeof m.ctx.pidTeam === "object" ? m.ctx.pidTeam : {},
+      names: m.ctx?.names && typeof m.ctx.names === "object" ? m.ctx.names : {},
+      pos: m.ctx?.pos && typeof m.ctx.pos === "object" ? m.ctx.pos : {},
+    },
+  };
+}
+
+function setStatsSummaryCache(id: string, summary: any) {
+  if (statsMatchSummaryCache.size >= STATS_SUMMARY_MAX) {
+    const oldest = statsMatchSummaryCache.keys().next().value;
+    if (oldest !== undefined) statsMatchSummaryCache.delete(oldest);
+  }
+  statsMatchSummaryCache.delete(id);
+  statsMatchSummaryCache.set(id, { at: Date.now(), data: summary });
+}
+
+async function loadStatsMatchSummaryMap(
+  ctx: AdvancedStatsServerContext,
+  fixtures: any[]
+): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  const uniq = [...new Set(fixtures.map((f) => String(f?.id || "")).filter(Boolean))];
+  if (!uniq.length) return out;
+  const now = Date.now();
+  const needLoad: string[] = [];
+  for (const id of uniq) {
+    const cachedFull = ctx.getMatch(id);
+    if (cachedFull) {
+      const compact = compactMatchForStats(cachedFull);
+      if (compact) {
+        out.set(id, compact);
+        setStatsSummaryCache(id, compact);
+        continue;
+      }
+    }
+    const cached = statsMatchSummaryCache.get(id);
+    if (cached && now - cached.at < STATS_SUMMARY_TTL_MS) {
+      out.set(id, cached.data);
+      continue;
+    }
+    needLoad.push(id);
+  }
+  if (!needLoad.length) return out;
+
+  if (typeof ctx.loadMatchesStatsSummary === "function") {
+    const CHUNK = 50;
+    for (let i = 0; i < needLoad.length; i += CHUNK) {
+      const chunk = needLoad.slice(i, i + CHUNK);
+      const projected = await ctx.loadMatchesStatsSummary(chunk);
+      if (projected) {
+        for (const id of chunk) {
+          const raw = projected.get(id);
+          if (raw) {
+            const compact = compactMatchForStats(raw);
+            if (compact) {
+              out.set(id, compact);
+              setStatsSummaryCache(id, compact);
+            }
+          }
+        }
+      } else {
+        await ctx.ensureMatches(chunk);
+        for (const id of chunk) {
+          const compact = compactMatchForStats(ctx.getMatch(id));
+          if (compact) {
+            out.set(id, compact);
+            setStatsSummaryCache(id, compact);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  const CHUNK = 35;
+  for (let i = 0; i < needLoad.length; i += CHUNK) {
+    const chunk = needLoad.slice(i, i + CHUNK);
+    await ctx.ensureMatches(chunk);
+    for (const id of chunk) {
+      const compact = compactMatchForStats(ctx.getMatch(id));
+      if (compact) {
+        out.set(id, compact);
+        setStatsSummaryCache(id, compact);
+      }
+    }
+  }
+  return out;
 }
 
 function resolveEventPlayerName(ctx: AdvancedStatsServerContext, pid: string, fallbackName?: string, mObj?: any): string {
@@ -390,7 +508,8 @@ export function extractMatchPenaltyAttempts(
 
 export async function computeGoalkeeperCompMetrics(
   ctx: AdvancedStatsServerContext,
-  fixtures: any[]
+  fixtures: any[],
+  preloadedSummaries?: Map<string, any>
 ): Promise<Map<string, {
   pid: string;
   name: string;
@@ -408,7 +527,6 @@ export async function computeGoalkeeperCompMetrics(
   currentCleanStreakMin: number;
   streakTeamName: string;
 }>> {
-  const db = ctx.getDb();
   const sorted = [...fixtures].sort(sortChrono);
   const gkMap = new Map<string, {
     pid: string;
@@ -428,8 +546,10 @@ export async function computeGoalkeeperCompMetrics(
     streakTeamName: string;
   }>();
 
-  await processMatchesInChunks(ctx, sorted, (f, mObj) => {
-    if (!f.st?.players || f.tech || ctx.isIntraSquad(f)) return;
+  const summaryMap = preloadedSummaries || (await loadStatsMatchSummaryMap(ctx, sorted));
+  for (const f of sorted) {
+    const mObj = summaryMap.get(f.id) || ctx.getMatch(f.id);
+    if (!f.st?.players || f.tech || ctx.isIntraSquad(f)) continue;
     const { hg, ag } = getFixtureGoals(f);
     const events: any[] = Array.isArray(mObj?.events) ? mObj.events : [];
     const ftEv = events.find((e) => e?.type === "fulltime");
@@ -558,7 +678,7 @@ export async function computeGoalkeeperCompMetrics(
         }
       }
     }
-  });
+  }
 
   for (const rec of gkMap.values()) {
     const shotsFaced = rec.saves + rec.conceded;
@@ -1580,6 +1700,12 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
       );
 
       const nonTechFx = doneFx.filter((f: any) => !f.tech).sort(sortChrono);
+      const lastDone = nonTechFx[nonTechFx.length - 1];
+      const respCacheKey = `${curSeason}|${scope}|${comp}|${nonTechFx.length}|${lastDone?.id || ""}|${(req as any).me?.role || "guest"}|${(req as any).me?.teamId || ""}`;
+      const cachedResp = recordsResponseCache.get(respCacheKey);
+      if (cachedResp && Date.now() - cachedResp.at < RECORDS_RESP_TTL_MS) {
+        return res.json(cachedResp.data);
+      }
 
       let biggestWin: any = null;
       let highestScoringMatch: any = null;
@@ -1810,9 +1936,11 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
         }
       }
 
-      await processMatchesInChunks(ctx, nonTechFx, (f, mObj) => {
+      const statsSummaryMap = await loadStatsMatchSummaryMap(ctx, nonTechFx);
+      for (const f of nonTechFx) {
+        const mObj = statsSummaryMap.get(f.id) || ctx.getMatch(f.id);
         const events: any[] = Array.isArray(mObj?.events) ? mObj.events : [];
-        if (!events.length) return;
+        if (!events.length) continue;
         const { hg, ag } = getFixtureGoals(f);
         const hName = ctx.tn(f.home);
         const aName = ctx.tn(f.away);
@@ -1854,9 +1982,9 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
           if (!fastestGoal || totalSec < fastestGoal.totalSec) fastestGoal = rec;
           if (!latestGoal || totalSec > latestGoal.totalSec) latestGoal = rec;
         }
-      });
+      }
 
-      const gkMap = await computeGoalkeeperCompMetrics(ctx, nonTechFx);
+      const gkMap = await computeGoalkeeperCompMetrics(ctx, nonTechFx, statsSummaryMap);
       const bestGkCleanStreak = Array.from(gkMap.values())
         .filter((g) => g.bestCleanStreakMin > 0)
         .sort((a, b) => b.bestCleanStreakMin - a.bestCleanStreakMin || b.currentCleanStreakMin - a.currentCleanStreakMin)[0] || null;
@@ -1898,7 +2026,7 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
       const goallessStreaks = buildTopStreaks("bestGoalless", "curGoalless", "bestGoallessFrom", "bestGoallessTo", "bestGoallessSeason", "bestGoallessComp");
       const cleanStreaks = buildTopStreaks("bestClean", "curClean", "bestCleanFrom", "bestCleanTo", "bestCleanSeason", "bestCleanComp");
 
-      res.json({
+      const payload = {
         scope,
         comp,
         compName: comp === "all" ? "Все турниры" : resolveCompDisplay(ctx, comp),
@@ -1924,7 +2052,13 @@ export function registerAdvancedStatsRoutes(app: Express, ctx: AdvancedStatsServ
           goallessStreaks,
           cleanStreaks,
         },
-      });
+      };
+      if (recordsResponseCache.size >= 40) {
+        const oldestKey = recordsResponseCache.keys().next().value;
+        if (oldestKey !== undefined) recordsResponseCache.delete(oldestKey);
+      }
+      recordsResponseCache.set(respCacheKey, { at: Date.now(), data: payload });
+      res.json(payload);
     } catch (err: any) {
       console.error("[GET /api/stats/records]", err);
       return ctx.fail(res, err?.message || "Ошибка загрузки Книги рекордов", 500);

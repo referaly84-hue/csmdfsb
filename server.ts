@@ -1918,6 +1918,10 @@ function getAdvancedStatsCtx(): AdvancedStatsServerContext {
     canViewFixture,
     ensureMatches: __srvCtx.ensureMatches,
     getMatch: (id: string) => __srvCtx.getMatch(id),
+    loadMatchesStatsSummary: (ids: string[]) =>
+      __srvCtx.pgActive && typeof __srvCtx.pgLoadMatchesStatsSummary === "function"
+        ? __srvCtx.pgLoadMatchesStatsSummary(ids)
+        : Promise.resolve(null),
     findStadiumForTeam: __srvCtx.findStadiumForTeam,
     findStadiumById: __srvCtx.findStadiumById,
     resolveFixtureStadiumId: __srvCtx.resolveFixtureStadiumId,

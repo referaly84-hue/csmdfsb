@@ -391,6 +391,7 @@ function makePreMatchHarness(overrides?: {
 
 function makeIsolatedTelegramApp(sampleToken: string) {
   const adminCode = "DIAG_ISOLATED_TG_ADMIN";
+  const webhookSecret = String(process.env.TG_WEBHOOK_SECRET || "").trim() || "diag_isolated_tg_webhook_secret";
   const db: any = {
     settings: { season: "2026/27", siteUrl: "https://example.test" },
     teams: [{ id: "t1", name: "Спартак", comp: "rpl", hasOwner: true }],
@@ -404,7 +405,7 @@ function makeIsolatedTelegramApp(sampleToken: string) {
   const srv: any = {
     app,
     db,
-    HARDCODED: {},
+    HARDCODED: { tgWebhookSecret: webhookSecret },
     DEFAULT_GEMINI_PRIMARY_MODEL: "gemini-4-hydrogen",
     S: () => "2026/27",
     syncSecretsFromDisk: () => {},
@@ -432,7 +433,7 @@ function makeIsolatedTelegramApp(sampleToken: string) {
     fail: (res: any, msg: string, code = 400) => res.status(code).json({ ok: 0, error: msg }),
   };
   registerTelegramAiModule(app, srv);
-  return { app, adminCode, db };
+  return { app, adminCode, db, webhookSecret };
 }
 
 export function buildSocialAndAlertSuites(): DiagnosticSuiteDef[] {
@@ -1033,7 +1034,7 @@ export function buildSocialAndAlertSuites(): DiagnosticSuiteDef[] {
         {
           name: "Настройка меню и ответы бота на /table, /matches, /club, /help, /rules",
           run: async () => {
-            const { app, adminCode } = makeIsolatedTelegramApp(sampleToken);
+            const { app, adminCode, webhookSecret } = makeIsolatedTelegramApp(sampleToken);
             const originalFetch = globalThis.fetch;
             let syncedMenuCommands: any[] = [];
             const sentMessages: Array<{ chatId: string; text: string }> = [];
@@ -1080,7 +1081,10 @@ export function buildSocialAndAlertSuites(): DiagnosticSuiteDef[] {
                 for (const [id, text] of [[910001, "/table"], [910002, "/matches"], [910003, "/club"], [910004, "/help"], [910005, "/rules"]] as const) {
                   const r = await originalFetch(`${base}/api/telegram/bot-webhook`, {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: {
+                      "Content-Type": "application/json",
+                      "x-telegram-bot-api-secret-token": webhookSecret,
+                    },
                     body: JSON.stringify({
                       update_id: id,
                       message: {

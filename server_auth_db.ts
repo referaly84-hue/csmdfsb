@@ -45,6 +45,7 @@ export function registerAuthDbModule(app: Express, __srvCtx: any) {
     pgLoadAiHistory: { enumerable: true, configurable: true, get: () => pgLoadAiHistory },
     pgLoadMatchesByIds: { enumerable: true, configurable: true, get: () => pgLoadMatchesByIds },
     pgLoadMatchesRefereeSummary: { enumerable: true, configurable: true, get: () => pgLoadMatchesRefereeSummary },
+    pgLoadMatchesStatsSummary: { enumerable: true, configurable: true, get: () => pgLoadMatchesStatsSummary },
     pgQueueState: { enumerable: true, configurable: true, get: () => pgQueueState },
     pgSaveAiHistoryItem: { enumerable: true, configurable: true, get: () => pgSaveAiHistoryItem },
     pool: { enumerable: true, configurable: true, get: () => pool, set: (v: any) => { pool = v; } },
@@ -1200,6 +1201,47 @@ async function pgLoadMatchesRefereeSummary(ids: string[]) {
       varReport: row.var_report || null,
       assistantsReport: row.assistants_report || null,
       events: Array.isArray(row.events) ? row.events : []
+    });
+  }
+  return out;
+}
+async function pgLoadMatchesStatsSummary(ids: string[]) {
+  const out = new Map<string, any>();
+  const uniq = [...new Set((ids || []).filter(Boolean))];
+  if (!uniq.length) return out;
+  const r = await q(
+    `SELECT
+       id,
+       CASE WHEN jsonb_typeof(data->'events') = 'array' THEN
+         (SELECT COALESCE(jsonb_agg(
+           jsonb_build_object(
+             'type', ev->'type',
+             'min', ev->'min',
+             'sec', ev->'sec',
+             'team', ev->'team',
+             'pids', ev->'pids',
+             'players', ev->'players',
+             'benchCard', ev->'benchCard'
+           )
+         ), '[]'::jsonb)
+          FROM jsonb_array_elements(data->'events') AS ev
+          WHERE ev->>'type' IN ('goal','own_goal','fulltime','sub','red'))
+       ELSE '[]'::jsonb END AS events,
+       data->'ctx'->'pidTeam' AS pid_team,
+       data->'ctx'->'names' AS names,
+       data->'ctx'->'pos' AS pos
+     FROM matches
+     WHERE id = ANY($1::text[])`,
+    [uniq]
+  );
+  for (const row of r.rows) {
+    out.set(row.id, {
+      events: Array.isArray(row.events) ? row.events : [],
+      ctx: {
+        pidTeam: row.pid_team && typeof row.pid_team === "object" ? row.pid_team : {},
+        names: row.names && typeof row.names === "object" ? row.names : {},
+        pos: row.pos && typeof row.pos === "object" ? row.pos : {},
+      }
     });
   }
   return out;

@@ -439,6 +439,7 @@ export interface ServerContext {
   pgFetchMatch: (id: string) => Promise<MatchRecord | null>;
   pgLoadMatchesByIds: (ids: string[]) => Promise<Map<string, MatchRecord>>;
   pgLoadMatchesRefereeSummary?: (ids: string[]) => Promise<Map<string, any>>;
+  pgLoadMatchesStatsSummary?: (ids: string[]) => Promise<Map<string, any>>;
   pgWriteFixtureNow: (id: string, fObj: any, posIdx?: number) => any;
   pgRefreshOwner: (fid: string, ownerId: string) => any;
   pgTryClaimFixture: (id: string, instanceId: string, opts?: { allowStatuses?: string[]; staleMs?: number }) => Promise<any>;
