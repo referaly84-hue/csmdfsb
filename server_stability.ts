@@ -145,8 +145,13 @@ export function redactSensitiveText(input: any, maxLen = 600): string {
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [REDACTED]")
     .replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/g, "[CODE]")
     .replace(/("?(?:password|secret|token|code|apiKey|geminiKeys|databaseUrl|x-token|x-code)"?\s*[:=]\s*)"?[^"\s,}]{3,}"?/gi, '$1"[REDACTED]"');
-  if (s.length > maxLen) s = s.slice(0, maxLen) + "…";
-  return s;
+  if (s.length > maxLen) {
+    let cut = maxLen;
+    const lastCode = s.charCodeAt(cut - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) cut -= 1;
+    s = s.slice(0, Math.max(0, cut)) + "…";
+  }
+  return s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
 }
 
 function sanitizeJsonDetails(raw: any, depth = 0): any {

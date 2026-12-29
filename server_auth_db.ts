@@ -83,8 +83,28 @@ var lastAutoDbUrlAttempted = "";
 var pool: any = null;
 var INSTANCE_ID = __srvCtx.crypto.randomBytes(6).toString("hex") + "_" + process.pid;
 var md5 = (s: any) => __srvCtx.crypto.createHash("md5").update(s).digest("hex");
-var clean = (json: any) => json.includes("\\u0000") ? json.replace(/\\u0000/g, "") : json;
-var jstr = (v: any) => clean(JSON.stringify(v === void 0 ? null : v));
+var _pgBadJsonEscapeRe = /(\\+)(u(?:0000|[dD][89aAbB][0-9a-fA-F]{2}(?:\\u[dD][c-fC-F][0-9a-fA-F]{2})?|[dD][c-fC-F][0-9a-fA-F]{2}))/g;
+var clean = (json: any): string => {
+  const s = typeof json === "string" ? json : "null";
+  if (!s.includes("\\u")) return s;
+  return s.replace(_pgBadJsonEscapeRe, (full, slashes: string, esc: string) => {
+    // Even backslash count means literal text (e.g. "\\u0000"), not a JSON escape sequence
+    if (slashes.length % 2 === 0) return full;
+    if (esc === "u0000") return slashes.slice(0, -1);
+    // Preserve valid UTF-16 surrogate pairs (\uD8xx\uDCxx)
+    if (esc.length === 11) return full;
+    // Strip lone UTF-16 surrogates rejected by PostgreSQL jsonb
+    return slashes.slice(0, -1);
+  });
+};
+var jstr = (v: any): string => {
+  const raw = JSON.stringify(v === void 0 ? null : v);
+  return clean(raw === void 0 ? "null" : raw);
+};
+var safePgSavedAt = (raw: any): number => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : Date.now();
+};
 var gen = (col: any, field: any) => `${col} text GENERATED ALWAYS AS (data->>'${field}') STORED`;
 var ARRAYS = [
   { key: "comps", table: "comps", cols: [gen("name", "name"), gen("type", "type")] },
@@ -779,7 +799,7 @@ async function syncState(
   force = false,
   target?: Set<string> | string[] | { tables?: Set<string> | string[]; kvKeys?: Set<string> | string[] }
 ) {
-  const savedAt = Number(db2?._savedAt) || Date.now();
+  const savedAt = safePgSavedAt(db2?._savedAt);
   let tableList: string[];
   let kvKeysFilter: Set<string> | null = null;
   if (force || !target) {
@@ -885,7 +905,7 @@ async function syncState(
         [`sync_ver:${d.table}`]
       );
       await c.query("COMMIT");
-    } catch (e) {
+    } catch (e: any) {
       await c.query("ROLLBACK").catch(() => {
       });
       if (d.isPartialKv) {
@@ -893,6 +913,9 @@ async function syncState(
         for (const k of (d.partialNext || new Map()).keys()) dirtyKvKeys.add(k);
       } else {
         dirtyTables.add(d.table);
+      }
+      if (e && typeof e === "object" && !e.__vrplTable) {
+        e.__vrplTable = d.table;
       }
       throw e;
     } finally {
@@ -1000,7 +1023,7 @@ async function pgCommitDictEntries(opts: {
   const dictUpserts = (opts.dictUpserts || []).filter((u) => ALLOWED_DICT_TABLES.has(u.table) && u.key);
   const dictDeletes = (opts.dictDeletes || []).filter((d) => ALLOWED_DICT_TABLES.has(d.table) && d.key);
   const kvUpserts = (opts.kvUpserts || []).filter((k) => k && k.key);
-  const savedAt = Number(opts.savedAt) || Date.now();
+  const savedAt = safePgSavedAt(opts.savedAt);
   const syncedUpdates: Array<{ table: string; key: string; json: string | null }> = [];
   const c = await pool.connect();
   try {
@@ -1054,7 +1077,7 @@ async function pgCommitLineupTx(opts: {
     if (pgRequired) throw new Error("PostgreSQL недоступен — состав не сохранён");
     return { ok: true, committed: false };
   }
-  const savedAt = Number(opts.savedAt) || Date.now();
+  const savedAt = safePgSavedAt(opts.savedAt);
   const syncedUpdates: Array<{ table: string; key: string; json: string | null }> = [];
   const c = await pool.connect();
   try {
@@ -1398,8 +1421,11 @@ async function runState(opts?: { forceFull?: boolean }) {
     } catch (e: any) {
       failed = true;
       _syncRetryFailures = Math.min(_syncRetryFailures + 1, 6);
-      console.error("PostgreSQL: запись базы не удалась, повторю:", e?.message || e);
-      __srvCtx.stabilityCtrl?.recordDatabaseError("PostgreSQL syncState", e);
+      const errTbl = e?.__vrplTable ? ` [table=${e.__vrplTable}]` : "";
+      const errDetail = e?.detail ? ` (${String(e.detail).slice(0, 140)})` : "";
+      const diagMsg = `${e?.message || e}${errTbl}${errDetail}`;
+      console.error("PostgreSQL: запись базы не удалась, повторю:", diagMsg);
+      __srvCtx.stabilityCtrl?.recordDatabaseError("PostgreSQL syncState", new Error(diagMsg));
       if (doFull) {
         fullScanPending = true;
       } else {
@@ -2628,7 +2654,7 @@ __srvCtx.app.post("/api/admin/database/cleanup-player-templates", __srvCtx.admin
       for (let i = 0; i < targetUpdates.length; i += CHUNK) {
         const part = targetUpdates.slice(i, i + CHUNK);
         const pIds = part.map((x: any) => x.id);
-        const pData = part.map((x: any) => JSON.stringify(x.next));
+        const pData = part.map((x: any) => jstr(x.next));
         await c.query(
           `UPDATE players AS p
            SET data = u.data::jsonb
@@ -2830,7 +2856,7 @@ __srvCtx.app.post("/api/admin/database/cleanup-staff-officials", __srvCtx.admin,
         }
         const ids = entries.map((x) => x.id);
         const positions = entries.map((x) => x.pos);
-        const payloads = entries.map((x) => JSON.stringify(x.next));
+        const payloads = entries.map((x) => jstr(x.next));
         await c.query(
           `INSERT INTO ${table} (id, pos, data)
            SELECT u.id, u.pos, u.data::jsonb
