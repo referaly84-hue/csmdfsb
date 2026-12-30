@@ -1031,6 +1031,10 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
   const OUTCOME_TYPES = new Set(["goal", "own_goal", "save", "miss", "post"]);
   const isStopWord = (s: string) => /(?:отмен|не\s+засчит|офсайд|вар(?![а-яё])|var(?![a-z])|флажок|проверя)/i.test(s || "");
 
+  const boothLead = ctx?.commentatorBooth?.lead?.shortName ? String(ctx.commentatorBooth.lead.shortName) : "";
+  const boothCo = (ctx?.commentatorBooth?.duo && ctx?.commentatorBooth?.co?.shortName) ? String(ctx.commentatorBooth.co.shortName) : "";
+  const altSpk = (base: string) => (boothLead && boothCo ? (base === boothLead ? boothCo : boothLead) : base);
+
   const arr = out;
   for (let i = 0; i < arr.length; i++) {
     const cur = arr[i];
@@ -1059,13 +1063,17 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
       }
       if (phases.strike.length > 0 && (phases.flight.length > 0 || phases.keeper.length > 0 || (hasOutcome && resIdx >= 0))) {
         cur.text = phases.strike.join(" ");
+        const curSpk = cur.speaker ? String(cur.speaker) : "";
         const beats: any[] = [];
         if (!hasHlBetween) {
           if (phases.flight.length > 0) {
-            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.flight.join(" ") });
+            const bSpk = curSpk ? altSpk(curSpk) : "";
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], ...(bSpk ? { speaker: bSpk } : {}), text: phases.flight.join(" ") });
           }
           if (phases.keeper.length > 0) {
-            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" ") });
+            const prevSpk = beats.length ? (beats[beats.length - 1].speaker || curSpk) : curSpk;
+            const bSpk = prevSpk ? altSpk(prevSpk) : "";
+            beats.push({ min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], ...(bSpk ? { speaker: bSpk } : {}), text: phases.keeper.join(" ") });
           }
         }
         if (beats.length > 0) {
@@ -1096,7 +1104,8 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
       const preOnly = [...phases.strike, ...phases.flight];
       if (phases.flight.length > 0 && phases.keeper.length > 0) {
         cur.text = phases.flight.join(" ");
-        const keeperEv: any = { min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], text: phases.keeper.join(" ") };
+        const kSpk = cur.speaker ? altSpk(String(cur.speaker)) : "";
+        const keeperEv: any = { min: cur.min, sec: cur.sec, team: cur.team, type: "highlight", players: [], pids: [], ...(kSpk ? { speaker: kSpk } : {}), text: phases.keeper.join(" ") };
         const nextEv = arr[i + 1];
         const tNext = nextEv && nextEv.min >= 0 ? tOf(nextEv) : Math.min(maxAllowedSec, tCur + 4);
         const avail = Math.max(0, tNext - tCur);
@@ -1183,8 +1192,12 @@ function splitAndSanitizeAttackEvents(out: any[], ctx: any, a: number, b: number
 
       if (preBeats.length > 0) {
         if (firstSpeaker) {
-          preBeats[0].speaker = firstSpeaker;
-          delete cur.speaker;
+          let sCursor = firstSpeaker;
+          for (let k = 0; k < preBeats.length; k++) {
+            preBeats[k].speaker = sCursor;
+            sCursor = altSpk(sCursor);
+          }
+          cur.speaker = sCursor;
         }
         cur.text = phases.outcome.join(" ");
 
@@ -1571,6 +1584,159 @@ function normalizeEvents(raw: any, a: number, b: number, ctx: any, prev: any[], 
         return true;
       });
     }
+    if (minEv > 0 && out.length > 0) {
+      // Rebuild pitch/bench/subbed-in tracking chronologically after cancelled subs were removed
+      const livePitch: Record<"home" | "away", Set<string>> = {
+        home: new Set<string>(ctx?.lineup?.home?.starters || []),
+        away: new Set<string>(ctx?.lineup?.away?.starters || [])
+      };
+      const liveSubbedIn = new Set<string>();
+      for (const pe of (prev || [])) {
+        if (!pe) continue;
+        if (pe.type === "sub") {
+          const sd = (pe.team === "home" || pe.team === "away") ? pe.team : (ctx?.pidSide?.[pe.pids?.[0]] || ctx?.pidSide?.[pe.pids?.[1]]);
+          if (sd === "home" || sd === "away") {
+            let inP = pe.pids?.[0], outP = pe.pids?.[1];
+            if (inP && outP && livePitch[sd as "home" | "away"].has(inP) && !livePitch[sd as "home" | "away"].has(outP)) {
+              [inP, outP] = [outP, inP];
+            }
+            if (outP) livePitch[sd as "home" | "away"].delete(outP);
+            if (inP) { livePitch[sd as "home" | "away"].add(inP); liveSubbedIn.add(inP); }
+          }
+        }
+      }
+      const skipBenchActionTypes = new Set([
+        "pass", "dribble", "shot", "save", "miss", "post", "foul", "tackle",
+        "duel", "possession", "cross", "corner", "freekick", "offside",
+        "intercept", "clearance", "highlight"
+      ]);
+      const phantomSubRe = /(?:,\s*)?(?:буквально\s+)?(?:только\s+что|совсем\s+недавно|лишь\s+минуту\s+назад|недавно)\s+(?:вышедш|выведенн|появивш|выпущенн|вступивш)[а-яё]*\s+(?:на\s+поле|в\s+игру|со\s+скамейки)(?:\s*,)?/gi;
+      const phantomFreshBenchRe = /(?:,\s*)?свеж(?:ий|ему|его|им|ая|ую)\s+(?:со\s+скамейки|джокер[а-яё]*)(?:\s*,)?/gi;
+      const subbedInSurnames = new Set<string>();
+      for (const spid of liveSubbedIn) {
+        const sn = getLastNameWord(ctx?.names?.[spid] || "");
+        if (sn) subbedInSurnames.add(__srvCtx.norm(sn));
+      }
+      const keptAfterBenchGuard: any[] = [];
+      for (const ev of out) {
+        if (!ev) continue;
+        if (ev.type === "sub") {
+          const sd = (ev.team === "home" || ev.team === "away") ? ev.team : (ctx?.pidSide?.[ev.pids?.[0]] || ctx?.pidSide?.[ev.pids?.[1]]);
+          if (sd === "home" || sd === "away") {
+            const inP = ev.pids?.[0], outP = ev.pids?.[1];
+            if (outP) livePitch[sd as "home" | "away"].delete(outP);
+            if (inP) {
+              livePitch[sd as "home" | "away"].add(inP);
+              liveSubbedIn.add(inP);
+              const sn = getLastNameWord(ctx?.names?.[inP] || "");
+              if (sn) subbedInSurnames.add(__srvCtx.norm(sn));
+            }
+          }
+          keptAfterBenchGuard.push(ev);
+          continue;
+        }
+        if (ev.min >= 0 && skipBenchActionTypes.has(ev.type) && Array.isArray(ev.pids) && ev.pids.length > 0) {
+          const p0 = ev.pids[0];
+          const sd0 = ctx?.pidSide?.[p0] || ev.team;
+          if ((sd0 === "home" || sd0 === "away") && benchSetBySide[sd0 as "home" | "away"].has(p0) && !livePitch[sd0 as "home" | "away"].has(p0) && !liveSubbedIn.has(p0)) {
+            continue;
+          }
+          if (ev.pids.length > 1) {
+            const keptPids: string[] = [p0];
+            const keptPlayers: string[] = ev.players?.[0] ? [ev.players[0]] : [];
+            for (let pi = 1; pi < ev.pids.length; pi++) {
+              const px = ev.pids[pi];
+              const sdx = ctx?.pidSide?.[px] || ev.team;
+              if ((sdx === "home" || sdx === "away") && benchSetBySide[sdx as "home" | "away"].has(px) && !livePitch[sdx as "home" | "away"].has(px) && !liveSubbedIn.has(px)) {
+                continue;
+              }
+              keptPids.push(px);
+              if (ev.players?.[pi]) keptPlayers.push(ev.players[pi]);
+            }
+            ev.pids = keptPids;
+            if (Array.isArray(ev.players)) ev.players = keptPlayers;
+          }
+        }
+        if (ev.min >= 0 && typeof ev.text === "string" && (phantomSubRe.test(ev.text) || phantomFreshBenchRe.test(ev.text))) {
+          phantomSubRe.lastIndex = 0;
+          phantomFreshBenchRe.lastIndex = 0;
+          const evHasSubbedInPid = Array.isArray(ev.pids) && ev.pids.some((p: string) => liveSubbedIn.has(p));
+          const evMentionsSubbedIn = !evHasSubbedInPid && (!ev.pids || ev.pids.length === 0) && (() => {
+            const normTxt = __srvCtx.norm(ev.text);
+            for (const sn of subbedInSurnames) {
+              if (sn.length >= 4 && normTxt.includes(sn)) return true;
+            }
+            return false;
+          })();
+          if (!evHasSubbedInPid && !evMentionsSubbedIn) {
+            const cleanPhrase = (m: string) => {
+              const startsComma = /^\s*,/.test(m);
+              const endsComma = /,\s*$/.test(m);
+              if (startsComma && endsComma) return " ";
+              return "";
+            };
+            ev.text = ev.text
+              .replace(phantomSubRe, cleanPhrase)
+              .replace(phantomFreshBenchRe, cleanPhrase)
+              .replace(/\s+,/g, ",")
+              .replace(/,\s*,/g, ",")
+              .replace(/\s{2,}/g, " ")
+              .trim();
+          }
+        }
+        keptAfterBenchGuard.push(ev);
+      }
+      out = keptAfterBenchGuard;
+    }
+  }
+  if (minEv > 0 && out.length > 0) {
+    // Auto-emit a paired yellow card when a foul explicitly states a booking was shown without a yellow event
+    const foulClaimsYellowRe = /(?:показывает|доста[её]т|выписывает|предъявляет|да[её]т|вручает|наказывает|получает|увидел\s+перед\s+собой|заработал|схлопотал|схватил)\s+[^.!?\n]{0,45}(?:ж[её]лт(?:ую|ой|ая)\s+карточк|горчичник|предупреждени[еяю])/i;
+    const foulNoYellowRe = /(?:без\s+(?:ж[её]лтой\s+)?карточк|без\s+предупрежден|без\s+горчичник|не\s+(?:показывает|доста[её]т|выписывает|да[её]т|лезет\s+в\s+карман|наказывает)|ограничивается\s+(?:устн|строгим\s+внушен|разговором)|обходит[а-яё]*\s+без|пока\s+без\s+карточ|следующ(?:ая|ую)\s+ж[её]лт|висит\s+на\s+(?:ж[её]лтой|карточк|предупрежден)|уже\s+(?:имеет|есть|висел|висела)|имевш[а-яё]+\s+предупрежден|пропустит\s+следующ|если\s+получит|на\s+грани\s+(?:ж[её]лтой|карточк|удален))/i;
+    const prevRecentCards = (prev || []).slice(-10).filter((pe: any) => pe && (pe.type === "yellow" || pe.type === "red"));
+    const autoYellows: Array<{ afterIdx: number; ev: any }> = [];
+    for (let i = 0; i < out.length; i++) {
+      const ev = out[i];
+      if (!ev || ev.type !== "foul" || ev.min < 0 || !ev.text) continue;
+      if (!foulClaimsYellowRe.test(ev.text) || foulNoYellowRe.test(ev.text)) continue;
+      const tCur = ev.min * 60 + (ev.sec || 0);
+      const actorPid = ev.pids?.[0] || "";
+      const actorName = ev.players?.[0] || (actorPid && ctx?.names?.[actorPid]) || "";
+      const actorKey = actorName ? __srvCtx.norm(actorName) : "";
+      const hasNearbyCard = (other: any) => {
+        if (!other || (other.type !== "yellow" && other.type !== "red")) return false;
+        const dt = Math.abs((other.min * 60 + (other.sec || 0)) - tCur);
+        if (dt > 120) return false;
+        const otherPid = other.pids?.[0] || "";
+        const otherKey = __srvCtx.norm(other.person || other.players?.[0] || "");
+        if (actorPid && otherPid && actorPid === otherPid) return true;
+        if (actorKey && otherKey && actorKey === otherKey) return true;
+        if (dt <= 30 && other.team === ev.team && !otherPid && !otherKey) return true;
+        return false;
+      };
+      if (out.some(hasNearbyCard) || prevRecentCards.some(hasNearbyCard)) continue;
+      const datName = actorName ? inflectRuPerson(actorName, "dat") : "";
+      autoYellows.push({
+        afterIdx: i,
+        ev: {
+          min: ev.min,
+          sec: Math.min(59, (ev.sec || 0) + 2),
+          team: ev.team,
+          type: "yellow",
+          players: actorName ? [actorName] : [],
+          pids: actorPid ? [actorPid] : [],
+          ...(ev.speaker ? { speaker: ev.speaker } : {}),
+          text: datName
+            ? `Арбитр показывает жёлтую карточку ${datName} за это нарушение.`
+            : `Арбитр показывает жёлтую карточку за это нарушение.`
+        }
+      });
+    }
+    if (autoYellows.length > 0) {
+      for (let k = autoYellows.length - 1; k >= 0; k--) {
+        out.splice(autoYellows[k].afterIdx + 1, 0, autoYellows[k].ev);
+      }
+    }
   }
   if (minEv > 0) {
     const alreadyRedNames = new Set((st.reds || []).map((x) => __srvCtx.norm(x)));
@@ -1768,10 +1934,14 @@ function normalizeEvents(raw: any, a: number, b: number, ctx: any, prev: any[], 
   const maxMinorProbs = out.length >= 15 ? 8 : 4;
   if (probs.length > maxMinorProbs) throw new Error([...new Set(probs)].slice(0, 6).join("; "));
   if (!out.length && minEv > 0) throw new Error("\u043D\u0435\u0442 \u0432\u0430\u043B\u0438\u0434\u043D\u044B\u0445 \u0441\u043E\u0431\u044B\u0442\u0438\u0439");
+  if (out.length > 0) {
+    sanitizeBroadcastConsistency(out, prev, ctx);
+  }
   if ((minEv > 0 || b >= 1) && out.length > 0) {
     out = diversifyMatchEvents(out, prev, ctx);
     out = dedupeExactMatchEvents(out, prev);
     sanitizeVarPenaltyParticipantText(out, ctx, prev);
+    backfillMissingSpeakers(out, prev, ctx);
   }
   if (ctx?.supportsVar !== false && minEv > 0 && out.length > 1) {
     const maxAllowedMin = (breakMins.includes(b) || b >= totalMin) ? b + 9 : b + 2;
@@ -1823,6 +1993,148 @@ function normalizeEvents(raw: any, a: number, b: number, ctx: any, prev: any[], 
     out.push({ min: Math.max(totalMin, lastMin), sec: 59, team: "none", type: "fulltime", players: [], pids: [], text: ctx?.isExtraTimePhase ? "Свисток об окончании дополнительного времени!" : "\u0424\u0438\u043D\u0430\u043B\u044C\u043D\u044B\u0439 \u0441\u0432\u0438\u0441\u0442\u043E\u043A!" });
   }
   return out;
+}
+
+function ruPlural(n: number, one: string, few: string, many: string): string {
+  const abs = Math.abs(Math.round(n));
+  const m100 = abs % 100;
+  const m10 = abs % 10;
+  if (m100 >= 11 && m100 <= 14) return many;
+  if (m10 === 1) return one;
+  if (m10 >= 2 && m10 <= 4) return few;
+  return many;
+}
+
+function sanitizeBroadcastConsistency(events: any[], prev: any[] = [], ctx?: any) {
+  if (!Array.isArray(events) || !events.length) return;
+  const stadiumBlob = `${ctx?.stadium || ""} ${ctx?.city || ""}`;
+  const isMoscowCity = /москв/i.test(stadiumBlob) && !/московск\w*\s+обл|подмоск|химк|красногорск|подольск|мытищ|люберц|балаших|раменск|домодедов|жуковск|одинцов|щ[её]лков/i.test(stadiumBlob);
+  const subMosMap: Record<string, string> = {
+    "ой": "столичной",
+    "ая": "столичная",
+    "ую": "столичную",
+    "ом": "столичном",
+    "ым": "столичным",
+    "ые": "столичные",
+    "ых": "столичных",
+    "ого": "столичного",
+    "ое": "столичное"
+  };
+
+  let realTemp: number | null = null;
+  if (typeof ctx?.weatherDetails?.temp === "number" && Number.isFinite(ctx.weatherDetails.temp)) {
+    realTemp = Math.round(ctx.weatherDetails.temp);
+  } else {
+    const wStr = String(ctx?.weather || "");
+    const wmSign = wStr.match(/([+−-])\s*(\d{1,2})\s*°\s*C/i);
+    const wmPlain = !wmSign ? wStr.match(/(?<!\d)(\d{1,2})\s*°\s*C/i) : null;
+    if (wmSign) {
+      realTemp = (wmSign[1] === "-" || wmSign[1] === "−" ? -1 : 1) * Number(wmSign[2]);
+    } else if (wmPlain) {
+      realTemp = Number(wmPlain[1]);
+    }
+  }
+  const fmtDegC = (t: number) => (t > 0 ? `+${t}°C` : t < 0 ? `−${Math.abs(t)}°C` : `0°C`);
+  const fmtTempWord = (t: number, capFirst: boolean) => {
+    const raw = t > 0 ? `плюс ${t}` : t < 0 ? `минус ${Math.abs(t)}` : `около нуля`;
+    return capFirst ? raw.charAt(0).toUpperCase() + raw.slice(1) : raw;
+  };
+  const stoppageRe = /(?:добавлен[оаы]?\s+(?:\d+|одн[ау]|дв[еа]|три|четыр[её]|пят[ья]|шест[ья]|сем[ья]|восем[ья]|девят[ья]|десят[ья])\s+мин|компенсир[а-яё]*\s+(?:\d+\s+)?(?:мин|врем)|четв[её]рт[а-яё]*\s+(?:арбитр|судь)[а-яё]*\s+(?:показыва|указыва|поднима)[а-яё]*[^.!?\n]{0,60}(?:мин|табло)|резервн[а-яё]*\s+(?:арбитр|судь)[а-яё]*\s+(?:показыва|указыва|поднима)[а-яё]*[^.!?\n]{0,60}(?:мин|табло))/i;
+  const foulCountClaimRe = /(уже\s+(?:(?:более|больше|свыше|около|почти|под|целых|аж)\s+)?|всего\s+(?:уже\s+)?(?:(?:более|больше|свыше|около|почти)\s+)?|зафиксировано\s+(?:уже\s+)?(?:(?:более|больше|свыше|около|почти)\s+)?)(\d{1,2})\s+фол(?:а|ов)?/gi;
+
+  let runningFouls = 0;
+  for (const pe of (prev || [])) {
+    if (pe?.type === "foul") runningFouls++;
+  }
+
+  for (const ev of events) {
+    if (!ev) continue;
+    if (ev.type === "foul") runningFouls++;
+    if (typeof ev.text !== "string" || !ev.text) continue;
+
+    // 1. Stoppage-time announcements belong to highlight, not fact ("Факт эфира")
+    if (ev.type === "fact" && stoppageRe.test(ev.text)) {
+      ev.type = "highlight";
+    }
+
+    // 2. Moscow stadium must not be called "подмосковной"
+    if (isMoscowCity) {
+      ev.text = ev.text.replace(/(?<![а-яё])подмосковн(ой|ая|ую|ом|ым|ые|ых|ого|ое)(\s+(?:арен|стадион|газон|дерб))/gi, (m: string, end: string, noun: string) => {
+        const repl = subMosMap[end.toLowerCase()] || `столичн${end.toLowerCase()}`;
+        const outWord = m[0] === m[0].toUpperCase() ? repl.charAt(0).toUpperCase() + repl.slice(1) : repl;
+        return `${outWord}${noun}`;
+      });
+    }
+
+    // 3. Align conflicting weather temperature mentions with ctx.weather
+    if (realTemp !== null) {
+      ev.text = ev.text.replace(/(?:([+−-])\s*)?(\d{1,2})\s*°\s*C(?![a-zа-яё])/gi, (m: string, sign: string, numStr: string) => {
+        const parsed = (sign === "-" || sign === "−" ? -1 : 1) * Number(numStr);
+        if (!Number.isFinite(parsed) || Math.abs(parsed - realTemp!) < 2) return m;
+        return fmtDegC(realTemp!);
+      });
+      ev.text = ev.text.replace(/(плюс|минус)\s+(\d{1,2})(?=\s*(?:градус|°|на\s+термометр|по\s+цельс))/gi, (m: string, word: string, numStr: string) => {
+        const parsed = (/^минус/i.test(word) ? -1 : 1) * Number(numStr);
+        if (!Number.isFinite(parsed) || Math.abs(parsed - realTemp!) < 2) return m;
+        return fmtTempWord(realTemp!, word[0] === word[0].toUpperCase());
+      });
+      ev.text = ev.text.replace(/((?:термометр|температур)\w*[^.!?\n]{0,25}?)(плюс|минус)\s+(\d{1,2})(?!\d)/gi, (m: string, lead: string, word: string, numStr: string) => {
+        const parsed = (/^минус/i.test(word) ? -1 : 1) * Number(numStr);
+        if (!Number.isFinite(parsed) || Math.abs(parsed - realTemp!) < 2) return m;
+        return `${lead}${fmtTempWord(realTemp!, word[0] === word[0].toUpperCase())}`;
+      });
+      if ((ev.min < 0 || /погод|термометр|воздух|температур|дожд|снег|мороз|тепл|холод|прохлад/i.test(ev.text)) && !/угл[ауом]|поворот|разворот|дуг/i.test(ev.text)) {
+        ev.text = ev.text.replace(/(?<!\d)(\d{1,2})\s*(градус(?:а|ов)?)(?![а-яё])/gi, (m: string, numStr: string) => {
+          const parsed = Number(numStr);
+          if (!Number.isFinite(parsed) || Math.abs(parsed - realTemp!) < 2) return m;
+          const absR = Math.abs(realTemp!);
+          const u = ruPlural(absR, "градус", "градуса", "градусов");
+          return `${realTemp! < 0 ? "−" : realTemp! > 0 ? "+" : ""}${absR} ${u}`;
+        });
+      }
+    }
+
+    // 4. Correct inflated/fabricated total foul count claims
+    if (ev.min >= 0) {
+      ev.text = ev.text.replace(foulCountClaimRe, (m: string, lead: string, numStr: string) => {
+        const claimed = Number(numStr);
+        if (!Number.isFinite(claimed)) return m;
+        if (claimed >= runningFouls + 5 || (claimed >= 10 && Math.abs(claimed - runningFouls) >= 6)) {
+          const cleanLead = lead.replace(/(?:более|больше|свыше|около|почти|под|целых|аж)\s*/gi, "");
+          if (runningFouls <= 0) return `${cleanLead}почти без фолов`;
+          return `${cleanLead}${runningFouls} ${ruPlural(runningFouls, "фол", "фола", "фолов")}`;
+        }
+        return m;
+      });
+    }
+  }
+}
+
+function backfillMissingSpeakers(events: any[], prev: any[] = [], ctx?: any) {
+  const booth = ctx?.commentatorBooth;
+  if (!booth || !Array.isArray(events) || !events.length) return;
+  const lead = booth.lead?.shortName ? String(booth.lead.shortName).trim() : "";
+  const co = (booth.duo && booth.co?.shortName) ? String(booth.co.shortName).trim() : "";
+  if (!lead || !co || lead === co) return;
+  let lastSpeaker = "";
+  for (let i = (prev?.length || 0) - 1; i >= 0; i--) {
+    const sp = prev[i]?.speaker;
+    if (typeof sp === "string" && sp.trim()) {
+      lastSpeaker = sp.trim();
+      break;
+    }
+  }
+  const alt = (s: string) => (s === lead ? co : lead);
+  for (const ev of events) {
+    if (!ev) continue;
+    if (typeof ev.speaker === "string" && ev.speaker.trim()) {
+      lastSpeaker = ev.speaker.trim();
+      continue;
+    }
+    const nextSpk = lastSpeaker ? alt(lastSpeaker) : lead;
+    ev.speaker = nextSpk;
+    lastSpeaker = nextSpk;
+  }
 }
 
 function getLastNameWord(name: string): string {
