@@ -617,29 +617,77 @@ function rowsOf(db2: any, onlyTables?: Set<string> | string[]) {
 }
 var isArrTable = (t: any) => ARRAY_TABLE_SET.has(t);
 var CHUNK_ROWS = 400;
-async function upsertRows(c: any, table2: any, rows: any) {
-  for (let i = 0; i < rows.length; i += CHUNK_ROWS) {
-    const part = rows.slice(i, i + CHUNK_ROWS);
-    const keys = part.map((r: any) => r.key), datas = part.map((r: any) => r.json);
-    if (isArrTable(table2)) {
-      await c.query(
-        `INSERT INTO ${table2} (id, pos, data) SELECT u.id, u.pos, u.data::jsonb FROM unnest($1::text[], $2::int[], $3::text[]) AS u(id, pos, data)
-         ON CONFLICT (id) DO UPDATE SET pos = EXCLUDED.pos, data = EXCLUDED.data`,
-        [keys, part.map((r: any) => r.pos), datas]
-      );
-    } else if (table2 === "settings" || table2 === "kv") {
-      await c.query(
-        `INSERT INTO ${table2} (key, value) SELECT u.key, u.data::jsonb FROM unnest($1::text[], $2::text[]) AS u(key, data)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [keys, datas]
-      );
-    } else {
-      await c.query(
-        `INSERT INTO ${table2} (key, data) SELECT u.key, u.data::jsonb FROM unnest($1::text[], $2::text[]) AS u(key, data)
-         ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data`,
-        [keys, datas]
-      );
+var KV_CHUNK_MAX_ROWS = 20;
+var SYNC_CHUNK_MAX_BYTES = 512 * 1024;
+var SYNC_QUERY_TIMEOUT_MS = 25e3;
+var SYNC_STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '25000'";
+function buildUpsertChunks(rows: any[], maxRows: number, maxBytes: number) {
+  const chunks: Array<{ rows: any[]; bytes: number }> = [];
+  let cur: any[] = [];
+  let curBytes = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const rowBytes = typeof r?.json === "string" ? r.json.length : 0;
+    if (cur.length > 0 && (cur.length >= maxRows || curBytes + rowBytes > maxBytes)) {
+      chunks.push({ rows: cur, bytes: curBytes });
+      cur = [];
+      curBytes = 0;
     }
+    cur.push(r);
+    curBytes += rowBytes;
+    if (rowBytes >= maxBytes && cur.length === 1) {
+      chunks.push({ rows: cur, bytes: curBytes });
+      cur = [];
+      curBytes = 0;
+    }
+  }
+  if (cur.length > 0) chunks.push({ rows: cur, bytes: curBytes });
+  return chunks;
+}
+function formatKvChunkDiag(part: any[]): string {
+  const top = [...part]
+    .sort((a: any, b: any) => (b?.json?.length || 0) - (a?.json?.length || 0))
+    .slice(0, 6)
+    .map((r: any) => `${String(r?.key || "?").slice(0, 48)}(${Math.round((r?.json?.length || 0) / 1024)}KB)`);
+  return top.length ? `keys=${top.join(",")}` : "";
+}
+async function upsertRows(c: any, table2: any, rows: any, opts?: { queryTimeoutMs?: number }) {
+  const maxRows = table2 === "kv" ? KV_CHUNK_MAX_ROWS : CHUNK_ROWS;
+  const chunks = buildUpsertChunks(rows, maxRows, SYNC_CHUNK_MAX_BYTES);
+  const queryTimeoutMs = Number(opts?.queryTimeoutMs || 0);
+  const runQ = (text: string, values: any[]) =>
+    queryTimeoutMs > 0 ? c.query({ text, values, query_timeout: queryTimeoutMs }) : c.query(text, values);
+  for (let ci = 0; ci < chunks.length; ci++) {
+    const part = chunks[ci].rows;
+    const keys = part.map((r: any) => r.key), datas = part.map((r: any) => r.json);
+    try {
+      if (isArrTable(table2)) {
+        await runQ(
+          `INSERT INTO ${table2} (id, pos, data) SELECT u.id, u.pos, u.data::jsonb FROM unnest($1::text[], $2::int[], $3::text[]) AS u(id, pos, data)
+           ON CONFLICT (id) DO UPDATE SET pos = EXCLUDED.pos, data = EXCLUDED.data`,
+          [keys, part.map((r: any) => r.pos), datas]
+        );
+      } else if (table2 === "settings" || table2 === "kv") {
+        await runQ(
+          `INSERT INTO ${table2} (key, value) SELECT u.key, u.data::jsonb FROM unnest($1::text[], $2::text[]) AS u(key, data)
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+          [keys, datas]
+        );
+      } else {
+        await runQ(
+          `INSERT INTO ${table2} (key, data) SELECT u.key, u.data::jsonb FROM unnest($1::text[], $2::text[]) AS u(key, data)
+           ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data`,
+          [keys, datas]
+        );
+      }
+    } catch (e: any) {
+      if (e && typeof e === "object" && table2 === "kv" && !e.__vrplKeysDiag) {
+        const diag = formatKvChunkDiag(part);
+        if (diag) e.__vrplKeysDiag = diag;
+      }
+      throw e;
+    }
+    if (ci + 1 < chunks.length) await yieldToLoop();
   }
 }
 async function deleteKeys(c: any, table2: any, keys: any) {
@@ -678,7 +726,7 @@ async function diffTableAsync(db2: any, table2: any, force = false, onlyKvKeys?:
         if (prevRow?.h !== entry.h) up.push({ key: k, pos: 0, json });
       }
       seen++;
-      if (seen % SYNC_YIELD_EVERY === 0 && Date.now() - sliceStart >= SYNC_SLICE_MS) {
+      if ((seen % SYNC_YIELD_EVERY === 0 || json.length >= 65536) && Date.now() - sliceStart >= SYNC_SLICE_MS) {
         await yieldToLoop();
         sliceStart = Date.now();
       }
@@ -758,7 +806,7 @@ async function diffTableAsync(db2: any, table2: any, force = false, onlyKvKeys?:
       if (HANDLED.has(k) || v === void 0) continue;
       processRow(k, 0, v);
       seen++;
-      if (seen % SYNC_YIELD_EVERY === 0 && Date.now() - sliceStart >= SYNC_SLICE_MS) {
+      if ((seen % SYNC_YIELD_EVERY === 0 || (nextRows.get(k)?.json?.length || 0) >= 65536) && Date.now() - sliceStart >= SYNC_SLICE_MS) {
         await yieldToLoop();
         sliceStart = Date.now();
       }
@@ -868,12 +916,13 @@ async function syncState(
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
+      await c.query(SYNC_STATEMENT_TIMEOUT_SQL);
       await c.query("SELECT pg_advisory_xact_lock(hashtext('vrpl_tbl:__full__'))");
       for (const d of allDiffs) {
         await c.query(`DELETE FROM ${d.table}`);
       }
       for (const d of changed) {
-        if (d.up.length) await upsertRows(c, d.table, d.up);
+        if (d.up.length) await upsertRows(c, d.table, d.up, { queryTimeoutMs: SYNC_QUERY_TIMEOUT_MS });
         await c.query(
           `INSERT INTO meta (key, value) VALUES ($1, '1'::jsonb) ON CONFLICT (key) DO UPDATE SET value = to_jsonb((COALESCE((meta.value)::bigint, 0) + 1))`,
           [`sync_ver:${d.table}`]
@@ -897,9 +946,10 @@ async function syncState(
     const c = await pool.connect();
     try {
       await c.query("BEGIN");
+      await c.query(SYNC_STATEMENT_TIMEOUT_SQL);
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`vrpl_tbl:${d.table}`]);
       if (d.del.length) await deleteKeys(c, d.table, d.del);
-      if (d.up.length) await upsertRows(c, d.table, d.up);
+      if (d.up.length) await upsertRows(c, d.table, d.up, { queryTimeoutMs: SYNC_QUERY_TIMEOUT_MS });
       await c.query(
         `INSERT INTO meta (key, value) VALUES ($1, '1'::jsonb) ON CONFLICT (key) DO UPDATE SET value = to_jsonb((COALESCE((meta.value)::bigint, 0) + 1))`,
         [`sync_ver:${d.table}`]
@@ -914,8 +964,9 @@ async function syncState(
       } else {
         dirtyTables.add(d.table);
       }
-      if (e && typeof e === "object" && !e.__vrplTable) {
-        e.__vrplTable = d.table;
+      if (e && typeof e === "object") {
+        if (!e.__vrplTable) e.__vrplTable = d.table;
+        if (!e.__vrplDetail && e.__vrplKeysDiag) e.__vrplDetail = e.__vrplKeysDiag;
       }
       throw e;
     } finally {
@@ -1400,7 +1451,7 @@ async function pgLoadSessions() {
 var STATE_DELAY_MS = 1500;
 var _syncRetryFailures = 0;
 var SYNC_RETRY_BASE_MS = 5e3;
-var SYNC_RETRY_MAX_MS = 30e3;
+var SYNC_RETRY_MAX_MS = 60e3;
 async function runState(opts?: { forceFull?: boolean }) {
   if (!__srvCtx.getDb) return;
   __srvCtx.stateDirty = false;
@@ -1422,7 +1473,8 @@ async function runState(opts?: { forceFull?: boolean }) {
       failed = true;
       _syncRetryFailures = Math.min(_syncRetryFailures + 1, 6);
       const errTbl = e?.__vrplTable ? ` [table=${e.__vrplTable}]` : "";
-      const errDetail = e?.detail ? ` (${String(e.detail).slice(0, 140)})` : "";
+      const rawDetail = e?.detail || e?.__vrplDetail || "";
+      const errDetail = rawDetail ? ` (${String(rawDetail).slice(0, 180)})` : "";
       const diagMsg = `${e?.message || e}${errTbl}${errDetail}`;
       console.error("PostgreSQL: запись базы не удалась, повторю:", diagMsg);
       __srvCtx.stabilityCtrl?.recordDatabaseError("PostgreSQL syncState", new Error(diagMsg));

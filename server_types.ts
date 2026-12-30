@@ -292,6 +292,7 @@ export interface ServerContext {
   MISTRAL_CIRCUIT_WINDOW_MS: number;
   MISTRAL_FALLBACK_WINDOW_MS: number;
   AI_MAX_LATE_MS: number;
+  globalAutoRetryCooldownUntil?: number;
   LINEUP_LOCK_BEFORE_MS: number;
   MIN_MATCH_PLAYERS: number;
   MAX_CUSTOM_ROLES: number;
@@ -843,6 +844,7 @@ export interface ServerContext {
   saveMatchBonusRecord: (...args: any[]) => any;
 
   _commStandingsMemo: any;
+  _teamStatsMemo?: Map<string, { at: number; data: any }>;
   _derbyIdxLen: number;
   _derbyIdxMap: any;
   _derbyIdxRef: any;

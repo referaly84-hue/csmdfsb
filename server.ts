@@ -1355,7 +1355,9 @@ function runAutoStartTick() {
     console.error("auto sync nt/friendly:", e?.message);
   }
   const now = Date.now(), lead = (db.settings.aiLeadSec !== void 0 ? +db.settings.aiLeadSec : 240) * 1e3;
+  const inGlobalAutoCooldown = now < Number(__srvCtx.globalAutoRetryCooldownUntil || 0);
   let skippedEmptySaved = false;
+  let retryEnqueuedThisTick = false;
   for (const f of db.fixtures || []) {
     if (f.season && f.season !== __srvCtx.S()) continue;
     if (__srvCtx.isOwnedByOtherInstance(f)) continue;
@@ -1370,6 +1372,8 @@ function runAutoStartTick() {
       continue;
     }
     if (f.status !== "scheduled" || f.noAuto || !__srvCtx.isAutoFx(f)) continue;
+    if (inGlobalAutoCooldown) continue;
+    if ((f.autoRetries || 0) > 0 && retryEnqueuedThisTick) continue;
     if (f.comp === __srvCtx.FRIENDLY_COMP && f.friendlyId) {
       const fr = (db.friendlyRequests || []).find((x: any) => x.id === f.friendlyId);
       if (!fr || fr.status !== "approved" || fr.adminApproval !== "approved") continue;
@@ -1416,6 +1420,7 @@ function runAutoStartTick() {
       const tourLbl = `${__srvCtx.compName(f.comp)} · ${__srvCtx.roundLabel(f)}`;
       void stabilityCtrl.ensurePreTourBackup(tourKey, tourLbl);
     }
+    if ((f.autoRetries || 0) > 0) retryEnqueuedThisTick = true;
     __srvCtx.enqueue(f.id, false, false);
   }
   if (skippedEmptySaved) __srvCtx.save("fixtures");

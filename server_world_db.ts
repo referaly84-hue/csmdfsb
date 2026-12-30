@@ -3211,6 +3211,7 @@ var invalidateAgg = () => {
   _natStatsMemo = null;
   _motRoundMemo = null;
   __srvCtx._commStandingsMemo = null;
+  __srvCtx._teamStatsMemo?.clear?.();
   _torCountsMemo = null;
   _torCountsInflight.clear();
 };

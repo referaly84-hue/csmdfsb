@@ -15,6 +15,7 @@ export function registerPublicHelpersModule(__srvCtx: any) {
     NATIONAL_QUOTA_POSES: { enumerable: true, configurable: true, get: () => NATIONAL_QUOTA_POSES },
     STAFF_SYS: { enumerable: true, configurable: true, get: () => STAFF_SYS },
     _commStandingsMemo: { enumerable: true, configurable: true, get: () => _commStandingsMemo, set: (v: any) => { _commStandingsMemo = v; } },
+    _teamStatsMemo: { enumerable: true, configurable: true, get: () => _teamStatsMemo },
     _derbyIdxLen: { enumerable: true, configurable: true, get: () => _derbyIdxLen, set: (v: any) => { _derbyIdxLen = v; } },
     _derbyIdxMap: { enumerable: true, configurable: true, get: () => _derbyIdxMap },
     _derbyIdxRef: { enumerable: true, configurable: true, get: () => _derbyIdxRef, set: (v: any) => { _derbyIdxRef = v; } },
@@ -1234,11 +1235,27 @@ async function summarizePlayersSeasonStatsAsync(pids: Iterable<string>, targetSe
   return summarizePlayersSeasonStatsSync(targetSet, targetSeason);
 }
 
+var _teamStatsMemo = new Map<string, { at: number; data: any }>();
+var TEAM_STATS_CACHE_TTL_MS = 60 * 1000;
+var TEAM_STATS_CACHE_MAX = 80;
+
 async function getTeamStats(teamId: any, query: any, includePortrait = false, viewerMe: any = null) {
   const t = __srvCtx.team(teamId);
   if (!t) return null;
   const period = String(query.period || "season").toLowerCase();
   const targetComp = String(query.comp || "all").toLowerCase();
+  const viewerScope = viewerMe?.role === "admin"
+    ? "admin"
+    : viewerMe?.role === "club"
+      ? `club:${String(viewerMe?.id || viewerMe?.teamId || viewerMe?.login || "")}`
+      : "public";
+  const memoKey = `${__srvCtx.S()}|${teamId}|${period}|${targetComp}|${String(query.month || "").trim()}|${String(query.season || "").trim()}|${includePortrait ? "1" : "0"}|${viewerScope}`;
+  const memoHit = _teamStatsMemo.get(memoKey);
+  if (memoHit && Date.now() - memoHit.at < TEAM_STATS_CACHE_TTL_MS) {
+    _teamStatsMemo.delete(memoKey);
+    _teamStatsMemo.set(memoKey, memoHit);
+    return { ...memoHit.data };
+  }
   const allTeamDoneFx = (__srvCtx.db.fixtures || []).filter(
     (f: any) => f.status === "done" && (f.home === teamId || f.away === teamId) && __srvCtx.canViewFixture(viewerMe, f)
   );
@@ -1674,7 +1691,11 @@ async function getTeamStats(teamId: any, query: any, includePortrait = false, vi
       loanUntil: __srvCtx.normalizeLoanUntil(dbP?.loanUntil) || null
     };
   });
-  return {
+  if (_teamStatsMemo.size >= TEAM_STATS_CACHE_MAX) {
+    const oldestKey = _teamStatsMemo.keys().next().value;
+    if (oldestKey !== undefined) _teamStatsMemo.delete(oldestKey);
+  }
+  const result = {
     team: pubTeam(t, !!includePortrait),
     period,
     activeMonth,
@@ -1740,6 +1761,8 @@ async function getTeamStats(teamId: any, query: any, includePortrait = false, vi
       bestGk
     }
   };
+  _teamStatsMemo.set(memoKey, { at: Date.now(), data: result });
+  return { ...result };
 }
 
 var cleanStr = (v: any, n: any) => String(v ?? "").replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, n);

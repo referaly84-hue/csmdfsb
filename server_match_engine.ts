@@ -32,6 +32,7 @@ export function registerMatchEngineModule(__srvCtx: ServerContext) {
     fullSim: { enumerable: true, configurable: true, get: () => fullSim },
     genLight: { enumerable: true, configurable: true, get: () => genLight },
     genPeriod: { enumerable: true, configurable: true, get: () => genPeriod },
+    globalAutoRetryCooldownUntil: { enumerable: true, configurable: true, get: () => globalAutoRetryCooldownUntil },
     indexNames: { enumerable: true, configurable: true, get: () => indexNames },
     isAutoFx: { enumerable: true, configurable: true, get: () => isAutoFx },
     isLightFx: { enumerable: true, configurable: true, get: () => isLightFx },
@@ -4025,6 +4026,8 @@ var queue: Array<{ id: string; manual: boolean }> = [];
 
 var running = 0;
 
+var globalAutoRetryCooldownUntil = 0;
+
 var STAFF_ROLE_LIST = ["head", "assistant", "gk", "fitness", "set_pieces", "attack", "analyst", "doctor"];
 
 var REQUIRED_STAFF_ROLES = ["head", "assistant", "gk", "fitness", "doctor"];
@@ -4464,6 +4467,7 @@ async function runMatch(id: string, opts: { manual?: boolean } = {}) {
         } : {})
       });
       if (!stillValid()) return;
+      globalAutoRetryCooldownUntil = 0;
       __srvCtx.stabilityCtrl?.recordGenerationSuccess({
         fixture: f,
         ms: Date.now() - genStartedAt,
@@ -4538,12 +4542,17 @@ async function runMatch(id: string, opts: { manual?: boolean } = {}) {
         } else {
           f.autoRetries = (f.autoRetries || 0) + 1;
           f.noAuto = false;
-          const backoffMs = e?.retryAfterMs
-            ? __srvCtx.clamp(Number(e.retryAfterMs), 12e3, 90e3)
+          const baseBackoffMs = e?.retryAfterMs
+            ? __srvCtx.clamp(Number(e.retryAfterMs), 15e3, 180e3)
             : (e?.daily || e?.quotaExhausted)
-              ? 90e3
-              : Math.min(60e3, 15e3 * f.autoRetries);
+              ? 120e3
+              : Math.min(180e3, 25e3 * f.autoRetries);
+          const jitterMs = Math.floor(Math.random() * 15e3);
+          const backoffMs = baseBackoffMs + jitterMs;
           f.autoRetryAt = Date.now() + backoffMs;
+          if (isTemporaryCooldown || e?.status === 429) {
+            globalAutoRetryCooldownUntil = Math.max(globalAutoRetryCooldownUntil, Date.now() + Math.min(baseBackoffMs, 60e3));
+          }
         }
       }
       persistFixtureFast(f);
