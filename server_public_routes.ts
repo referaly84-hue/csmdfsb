@@ -850,6 +850,9 @@ ${prevHistoryLines ? `\nУЖЕ ЗАДАННЫЕ ВОПРОСЫ И ТВОИ ОТ�
 
 __srvCtx.app.get("/api/cup/structure", (req: any, res: any) => {
   if (!__srvCtx.db.cupState2026) __srvCtx.advanceCup();
+  else if ((__srvCtx.pruneStaleCupFixtures?.() || 0) > 0) {
+    __srvCtx.save(["fixtures", "lineups", "cupState2026"]);
+  }
   if (__srvCtx.db.cupState2026 && !__srvCtx.db.cupState2026.finalVenue) {
     __srvCtx.db.cupState2026.finalVenue = __srvCtx.CUP_FINAL_VENUE;
     __srvCtx.save("cupState2026");

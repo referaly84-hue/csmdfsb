@@ -5,6 +5,7 @@ export function registerScheduleTgModule(__srvCtx: any) {
     LINEUP_LOCK_BEFORE_MS: { enumerable: true, configurable: true, get: () => LINEUP_LOCK_BEFORE_MS },
     TGI: { enumerable: true, configurable: true, get: () => TGI },
     advanceCup: { enumerable: true, configurable: true, get: () => advanceCup },
+    pruneStaleCupFixtures: { enumerable: true, configurable: true, get: () => pruneStaleCupFixtures },
     buildTodayMatchesTgMessage: { enumerable: true, configurable: true, get: () => buildTodayMatchesTgMessage },
     enqueueClubTgMessage: { enumerable: true, configurable: true, get: () => enqueueClubTgMessage },
     ensureDualTimes: { enumerable: true, configurable: true, get: () => ensureDualTimes },
@@ -624,6 +625,71 @@ function genSeason(start: any, name: any, opts: any) {
   __srvCtx.save(["fixtures", "teams", "cupState2026", "players", "staffDiscipline"]);
 }
 
+function pruneStaleCupFixtures(): number {
+  const sFx = __srvCtx.seasonFx().filter((f: any) => f && f.comp === "cup");
+  if (!sFx.length) return 0;
+  const byStage = (stage: string) => sFx.filter((f: any) => f.cupStage === stage);
+  const isAllDone = (list: any[], minLen = 1) => list.length >= minLen && list.every((f: any) => f.status === "done");
+  const canPrune = (list: any[]) => list.length > 0 && list.every((f: any) => f.status === "scheduled");
+
+  const r16 = byStage("rpl_playoff_r16");
+  const regR16 = byStage("regions_r16");
+  const qf = byStage("rpl_playoff_qf");
+  const regR16P2 = byStage("regions_r16_p2");
+  const regQF = byStage("regions_qf");
+  const sf = byStage("rpl_playoff_sf");
+  const regSF = byStage("regions_sf");
+  const regFin = byStage("regions_final");
+  const superFin = sFx.filter((f: any) => f.cupStage === "superfinal" || f.cupPath === "superfinal");
+
+  const r16Done = isAllDone(r16, 8);
+  const regR16Done = isAllDone(regR16, 4);
+  const qfDone = isAllDone(qf, 4);
+  const regR16P2Done = isAllDone(regR16P2, 4);
+  const regQFDone = isAllDone(regQF, 2);
+  const sfDone = isAllDone(sf, 2);
+  const regSFDone = isAllDone(regSF, 2);
+  const regFinDone = isAllDone(regFin, 1);
+
+  const prunedIds = new Set<string>();
+  const prunedStages = new Set<string>();
+  const markPrune = (stage: string, list: any[]) => {
+    if (!canPrune(list)) return;
+    prunedStages.add(stage);
+    for (const f of list) if (f?.id) prunedIds.add(f.id);
+  };
+
+  if (r16.length > 0 && !r16Done) markPrune("rpl_playoff_qf", qf);
+  if ((r16.length > 0 && !r16Done) || (regR16.length > 0 && !regR16Done)) markPrune("regions_r16_p2", regR16P2);
+  if ((regR16P2.length > 0 && !regR16P2Done) || prunedStages.has("regions_r16_p2")) markPrune("regions_qf", regQF);
+  if ((qf.length > 0 && !qfDone) || prunedStages.has("rpl_playoff_qf")) markPrune("rpl_playoff_sf", sf);
+  if ((qf.length > 0 && !qfDone) || prunedStages.has("rpl_playoff_qf") || (regQF.length > 0 && !regQFDone) || prunedStages.has("regions_qf")) {
+    markPrune("regions_sf", regSF);
+  }
+  const isLegacyRegionsTree = regFin.length > 0 && regR16P2.length === 0 && regSF.length === 0;
+  if (!isLegacyRegionsTree && ((regSF.length > 0 && !regSFDone) || prunedStages.has("regions_sf"))) {
+    markPrune("regions_final", regFin);
+  }
+  if ((sf.length > 0 && !sfDone) || prunedStages.has("rpl_playoff_sf") || (regFin.length > 0 && !regFinDone) || prunedStages.has("regions_final")) {
+    markPrune("superfinal", superFin);
+  }
+
+  if (!prunedIds.size) return 0;
+  __srvCtx.db.fixtures = (__srvCtx.db.fixtures || []).filter((f: any) => !f || !prunedIds.has(f.id));
+  if (__srvCtx.db.lineups && typeof __srvCtx.db.lineups === "object") {
+    for (const k of Object.keys(__srvCtx.db.lineups)) {
+      const fid = k.split(":")[0];
+      if (prunedIds.has(fid)) delete __srvCtx.db.lineups[k];
+    }
+  }
+  if (__srvCtx.db.cupState2026?.playoff?.superFinal?.id && prunedIds.has(__srvCtx.db.cupState2026.playoff.superFinal.id)) {
+    delete __srvCtx.db.cupState2026.playoff.superFinal;
+    if (__srvCtx.db.cupState2026.stage === "final") __srvCtx.db.cupState2026.stage = "playoff_spring";
+  }
+  if (typeof __srvCtx.invalidateAgg === "function") __srvCtx.invalidateAgg();
+  return prunedIds.size;
+}
+
 function advanceCup() {
   const ko = (off: any) => __srvCtx.addDays(__srvCtx.db.cupState2026?.calBase || "2026-07-18", off);
   if (!__srvCtx.db.cupState2026) {
@@ -637,6 +703,8 @@ function advanceCup() {
     __srvCtx.db.fixtures = __srvCtx.db.fixtures.filter((f: any) => f.comp !== "cup").concat(cupFixtures);
     __srvCtx.save(["cupState2026", "fixtures", "players", "staffDiscipline", "teams"]);
   }
+  const prunedCount = pruneStaleCupFixtures();
+  if (prunedCount > 0) __srvCtx.save(["fixtures", "lineups", "cupState2026"]);
   __srvCtx.recalculateCupGroups(__srvCtx.db.cupState2026, __srvCtx.seasonFx());
   for (let r = 1; r <= 5; r++) {
     const roundFx = __srvCtx.seasonFx().filter((f: any) => f.comp === "cup" && f.cupPath === "regions_qual" && f.qualRound === r);

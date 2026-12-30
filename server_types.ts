@@ -692,6 +692,7 @@ export interface ServerContext {
   checkPlayoffShootout: (f: any, m?: any) => any;
   getShootoutParticipants: (f: any, m: any, side: "home" | "away", rFn: () => number) => { takers: any[]; gk: any; [key: string]: any };
   advanceCup: (f?: any) => any;
+  pruneStaleCupFixtures?: () => number;
   recalculateCupGroups: () => any;
   assignReferee: (f: any, siblingList?: any[]) => any;
   getRefereeSeedRating: (r: any) => number;
