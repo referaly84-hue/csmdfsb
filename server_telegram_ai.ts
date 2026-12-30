@@ -351,9 +351,18 @@ async function llm(sys: any, user: any, { json = true, schema = null as any, tas
   cx.calls++;
 
   const now = Date.now();
-  const activeGeminiModel = getGeminiModel();
-  const effectiveModel = getEffectiveGeminiModel(now);
-  const rawChain = [effectiveModel, activeGeminiModel, ...__srvCtx.GEMINI_PRESET_MODELS].filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+  const isFullMatchTask = task === "match";
+  const isLiteGeminiModel = (m: string) => /flash-lite|-lite\b/i.test(String(m || ""));
+  const activeGeminiModelRaw = getGeminiModel();
+  const activeGeminiModel = isFullMatchTask && isLiteGeminiModel(activeGeminiModelRaw)
+    ? (__srvCtx.GEMINI_PRESET_MODELS.find((m: string) => !isLiteGeminiModel(m)) || __srvCtx.DEFAULT_GEMINI_PRIMARY_MODEL)
+    : activeGeminiModelRaw;
+  const effectiveModelRaw = getEffectiveGeminiModel(now);
+  const effectiveModel = isFullMatchTask && isLiteGeminiModel(effectiveModelRaw)
+    ? activeGeminiModel
+    : effectiveModelRaw;
+  const rawChain = [effectiveModel, activeGeminiModel, ...__srvCtx.GEMINI_PRESET_MODELS]
+    .filter((m, idx, arr) => m && arr.indexOf(m) === idx && (!isFullMatchTask || !isLiteGeminiModel(m)));
   const modelHealthScore = (m: string) => {
     const st = __srvCtx.modelErrorStreak.get(m);
     const streak = st && (now - st.lastFailAt < 15 * 60 * 1000) ? st.streak : 0;
@@ -581,7 +590,8 @@ async function llm(sys: any, user: any, { json = true, schema = null as any, tas
     return null;
   };
 
-  if (mProvs.length && !(__srvCtx.mistralSkipUntil > Date.now())) {
+  const allowSecondaryProviders = !isFullMatchTask || gProvs.length === 0;
+  if (allowSecondaryProviders && mProvs.length && !(__srvCtx.mistralSkipUntil > Date.now())) {
     const mPrimary = __srvCtx.HARDCODED.mistralModel || __srvCtx.DEFAULT_MISTRAL_PRIMARY_MODEL;
     const mFallback = __srvCtx.HARDCODED.mistralFallbackModel || __srvCtx.DEFAULT_MISTRAL_FALLBACK_MODEL;
 
@@ -596,18 +606,20 @@ async function llm(sys: any, user: any, { json = true, schema = null as any, tas
     }
   }
 
-  for (const p of oProvs) {
-    if (__srvCtx.getCooldownEntry(p.key, p.model, Date.now())) continue;
-    hadAnyAttempt = true;
-    const res = await runProviderAttempt(p, p.model, false);
-    if (res.ok) return res.text;
+  if (allowSecondaryProviders) {
+    for (const p of oProvs) {
+      if (__srvCtx.getCooldownEntry(p.key, p.model, Date.now())) continue;
+      hadAnyAttempt = true;
+      const res = await runProviderAttempt(p, p.model, false);
+      if (res.ok) return res.text;
 
-    const errObj = res.err;
-    trackErr(errObj);
-    if (errObj.authInvalid || errObj.billingInvalid || errObj.status === 401 || errObj.status === 402 || errObj.status === 403 || errObj.status === 429 || errObj.status === 404 || errObj.status >= 500 || errObj.name === "AbortError" || errObj.networkError) {
-      __srvCtx.coolKey(p, errObj, p.model);
+      const errObj = res.err;
+      trackErr(errObj);
+      if (errObj.authInvalid || errObj.billingInvalid || errObj.status === 401 || errObj.status === 402 || errObj.status === 403 || errObj.status === 429 || errObj.status === 404 || errObj.status >= 500 || errObj.name === "AbortError" || errObj.networkError) {
+        __srvCtx.coolKey(p, errObj, p.model);
+      }
+      await __srvCtx.sleep(errObj.badJson ? 80 : 120);
     }
-    await __srvCtx.sleep(errObj.badJson ? 80 : 120);
   }
 
   if (!hadAnyAttempt && cooledFallback.length) {
@@ -625,9 +637,9 @@ async function llm(sys: any, user: any, { json = true, schema = null as any, tas
   if (!hadAnyAttempt) {
     cx.calls = Math.max(0, cx.calls - 1);
     const activeCooldowns = [
-      ...gProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, effectiveModel, now)),
-      ...mProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, getEffectiveMistralModel(now), now)),
-      ...oProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, p.model, now))
+      ...modelChain.flatMap((m: string) => gProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, m, now))),
+      ...(allowSecondaryProviders ? mProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, getEffectiveMistralModel(now), now)) : []),
+      ...(allowSecondaryProviders ? oProvs.map((p: any) => __srvCtx.getCooldownEntry(p.key, p.model, now)) : [])
     ].filter(Boolean);
     const hasDailyCooldown = activeCooldowns.some((kc: any) => kc?.daily);
     const hasRateOrTransientCooldown = activeCooldowns.some((kc: any) => !kc?.authInvalid && !kc?.billingInvalid && !kc?.notFound && (kc?.status === 429 || kc?.status >= 500 || kc?.status === 408 || kc?.status === 524 || kc?.status === 0));

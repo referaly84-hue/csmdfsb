@@ -2003,6 +2003,21 @@ async function genPeriod(a: number, b: number, ctx: any, prev: any[], note: any,
       const breakMins: number[] = Array.isArray(mf.breakMinutes) ? mf.breakMinutes : [45];
       const isGoldenGoalDone = !!(ctx?.isExtraTimePhase && ctx?.extraTimeRule?.goldenGoal && rawEvents.some((x) => ["goal", "own_goal"].includes(normalizeEventType(x?.type))) && rawEvents.some((x) => normalizeEventType(x?.type) === "fulltime"));
       const evs = normalizeEvents(rawEvents, a, b, ctx, prev, 3, { strictLegionSub: false, lenient: attempt + 1 >= maxAttempts });
+      if (!isGoldenGoalDone && !ctx?.isExtraTimePhase && (b - a + 1) >= 18) {
+        const spanMin = b - a + 1;
+        const inGameEvs = evs.filter((x: any) => Number(x?.min) >= 0);
+        const minInGame = spanMin >= 35
+          ? Math.max(24, Math.round((spanMin / 45) * 32))
+          : Math.max(14, Math.round((spanMin / 45) * 30));
+        if (inGameEvs.length < minInGame) {
+          throw new Error(`слишком мало игровых событий за отрезок ${a}–${b} (${inGameEvs.length}, минимум ${minInGame}) — опиши матч полноценно по минутам (ориентир ${Math.round((spanMin / 45) * 50)}–${Math.round((spanMin / 45) * 85)} событий) с передачами, отборами, фолами, стандартами и ударами обеих команд`);
+        }
+        const minShots = spanMin >= 35 ? 3 : 1;
+        const shotCnt = inGameEvs.filter((x: any) => x?.type === "shot" || x?.type === "penalty").length;
+        if (shotCnt < minShots) {
+          throw new Error(`слишком мало ударов по воротам за отрезок ${a}–${b} (${shotCnt}, минимум ${minShots}) — добавь естественную остроту и удары с обеих сторон, а не только перепасовку`);
+        }
+      }
       if (!isGoldenGoalDone) {
         const [scH, scA] = rescore(prev.concat(evs));
         const lastEvMin = evs.length ? Math.max(b, Number(evs[evs.length - 1].min) || b) : b;

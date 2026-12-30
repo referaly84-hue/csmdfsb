@@ -590,7 +590,8 @@ function recordModelSuccess(model: string) {
   const pStreak = modelErrorStreak.get(primary);
   const pFailedRecently = !!pStreak && pStreak.streak >= 2 && (now - pStreak.lastFailAt < 15 * 60 * 1000);
   const pCooling = __srvCtx.getGeminiKeys().some((k) => !!getCooldownEntry(k, primary, now));
-  if (pFailedRecently || pCooling) {
+  const isLiteFallback = /flash-lite|-lite\b/i.test(model) && !/flash-lite|-lite\b/i.test(primary);
+  if (!isLiteFallback && (pFailedRecently || pCooling)) {
     stickyFallbackModel = {
       model,
       until: now + 15 * 60 * 1000,
