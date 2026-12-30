@@ -3066,16 +3066,92 @@ async function getTeamOfRoundStatsForComp(comp: string): Promise<TorCompStats> {
       return emptyRes;
     }
 
-    const matchesMap: Record<string, any> = {};
-    await forEachMatchByIds(compFx.map((f: any) => f.id), (id, m) => {
-      matchesMap[id] = m;
-    });
-    const teamsMap = Object.fromEntries(__srvCtx.db.teams.map((t: any) => [t.id, __srvCtx.pubTeam(t, false)]));
     const rounds = [...new Set(compFx.map((f: any) => roundLabel(f)))];
+    const cacheMap = __srvCtx.db?.settings?.roundAwardsAiCache || {};
+    const cachedByRound = new Map<string, any>();
+    const uncachedRounds: string[] = [];
+    const roundFxByLabel = new Map<string, any[]>();
+    for (const f of compFx) {
+      const rl = String(roundLabel(f));
+      let arr = roundFxByLabel.get(rl);
+      if (!arr) {
+        arr = [];
+        roundFxByLabel.set(rl, arr);
+      }
+      arr.push(f);
+    }
+
+    const canUseCache =
+      typeof __srvCtx.getRoundAwardsCacheKey === "function" &&
+      typeof __srvCtx.computeRoundFxSignature === "function";
+
+    for (const rLabel of rounds) {
+      const rl = String(rLabel);
+      const rFx = roundFxByLabel.get(rl) || [];
+      if (canUseCache && rFx.length) {
+        const ck = __srvCtx.getRoundAwardsCacheKey(curS, comp, rl);
+        const sig = __srvCtx.computeRoundFxSignature(rFx);
+        const cached = cacheMap[ck];
+        if (cached && cached.selectionSource === "ai" && cached.signature === sig && Array.isArray(cached.starters) && cached.starters.length > 0) {
+          cachedByRound.set(rl, cached);
+          continue;
+        }
+      }
+      uncachedRounds.push(rl);
+    }
+
+    const matchesMap: Record<string, any> = {};
+    let teamsMap: Record<string, any> | null = null;
+    if (uncachedRounds.length > 0) {
+      const neededIds: string[] = [];
+      for (const rl of uncachedRounds) {
+        for (const f of (roundFxByLabel.get(rl) || [])) {
+          neededIds.push(f.id);
+        }
+      }
+      if (neededIds.length > 0) {
+        await forEachMatchByIds(neededIds, (id, m) => {
+          matchesMap[id] = m;
+        });
+      }
+      teamsMap = Object.fromEntries(__srvCtx.db.teams.map((t: any) => [t.id, __srvCtx.pubTeam(t, false)]));
+    }
 
     for (let ri = 0; ri < rounds.length; ri++) {
-      const rLabel = rounds[ri];
-      const tor = __srvCtx.buildTeamOfRound(rLabel, comp, compFx, matchesMap, teamsMap);
+      const rLabel = String(rounds[ri]);
+      const cached = cachedByRound.get(rLabel);
+      if (cached) {
+        const usedPids = new Set<string>();
+        for (const s of cached.starters) {
+          const pid = String(s?.playerId || s?.pid || "");
+          if (!pid || usedPids.has(pid)) continue;
+          const pObj = player(pid);
+          if (!pObj) continue;
+          usedPids.add(pid);
+          const tid = String(pObj.teamId || "");
+          if (!countsByPid[pid]) {
+            countsByPid[pid] = {
+              pid,
+              n: pObj.name || "Игрок",
+              pos: pObj.pos || s.slotPos || "",
+              t: tid,
+              team: tid ? tn(tid) : "",
+              teamLogo: tid ? teamLogo(tid) : "",
+              tor: 0,
+              rounds: []
+            };
+          }
+          countsByPid[pid].tor += 1;
+          countsByPid[pid].rounds.push(rLabel);
+          if (tid) {
+            countsByPid[pid].t = tid;
+            countsByPid[pid].team = tn(tid);
+            countsByPid[pid].teamLogo = teamLogo(tid);
+          }
+        }
+        continue;
+      }
+      const tor = __srvCtx.buildTeamOfRound(rLabel, comp, compFx, matchesMap, teamsMap || {});
       for (const p of (tor?.starters || [])) {
         const pid = String(p.pid || p.playerId || "");
         if (!pid) continue;
@@ -3092,7 +3168,7 @@ async function getTeamOfRoundStatsForComp(comp: string): Promise<TorCompStats> {
           };
         }
         countsByPid[pid].tor += 1;
-        countsByPid[pid].rounds.push(String(rLabel));
+        countsByPid[pid].rounds.push(rLabel);
         if (p.team) countsByPid[pid].team = p.team;
         if (p.teamLogo) countsByPid[pid].teamLogo = p.teamLogo;
         if (p.teamId) countsByPid[pid].t = p.teamId;

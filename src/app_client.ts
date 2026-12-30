@@ -3641,6 +3641,48 @@ registerClientModals(__cliCtx);
 registerClientCupFixtures(__cliCtx);
 registerClientTeamStats(__cliCtx);
 
+const _CHUNK_RELOAD_KEY = 'vrpl_chunk_reload_at';
+function isChunkLoadError(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk \d+ failed/i.test(msg);
+}
+function tryRecoverStaleChunk(err: any): boolean {
+  if (!isChunkLoadError(err)) return false;
+  try {
+    const last = Number(sessionStorage.getItem(_CHUNK_RELOAD_KEY) || 0);
+    const now = Date.now();
+    if (!Number.isFinite(last) || now - last > 30_000) {
+      sessionStorage.setItem(_CHUNK_RELOAD_KEY, String(now));
+      window.location.reload();
+      return true;
+    }
+  } catch {
+    // sessionStorage unavailable (private mode / restricted iframe)
+  }
+  return false;
+}
+window.addEventListener('vite:preloadError', (ev: any) => {
+  if (tryRecoverStaleChunk(ev?.payload || ev?.error || new Error('Failed to fetch dynamically imported module'))) {
+    try { ev?.preventDefault?.(); } catch {}
+  }
+});
+async function retryImportOnce<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isChunkLoadError(err)) throw err;
+    await new Promise((r) => setTimeout(r, 300));
+    try {
+      return await fn();
+    } catch (err2) {
+      if (tryRecoverStaleChunk(err2)) {
+        return new Promise<T>(() => {});
+      }
+      throw err2;
+    }
+  }
+}
+
 const _coreLazyCache = new Map<string, Promise<void>>();
 function registerLazyOnce(key: string, loader: () => Promise<void>): Promise<void> {
   const existing = _coreLazyCache.get(key);
@@ -3654,27 +3696,28 @@ function registerLazyOnce(key: string, loader: () => Promise<void>): Promise<voi
 }
 function ensureClientLineup() {
   return registerLazyOnce('lineup', async () => {
-    const m = await import('./client_lineup.ts');
+    const m = await retryImportOnce(() => import('./client_lineup.ts'));
     m.registerClientLineup(__cliCtx);
   });
 }
 function ensureClientClub() {
   return registerLazyOnce('club', async () => {
     await ensureClientLineup();
-    const m = await import('./client_club.ts');
+    const m = await retryImportOnce(() => import('./client_club.ts'));
     m.registerClientClub(__cliCtx);
   });
 }
 function ensureClientAdmin() {
   return registerLazyOnce('admin', async () => {
     await ensureClientLineup();
-    const m = await import('./client_admin.ts');
+    const m = await retryImportOnce(() => import('./client_admin.ts'));
     m.registerClientAdmin(__cliCtx);
   });
 }
 function ensureClientMatch() {
   return registerLazyOnce('match', async () => {
-    const m = await import('./client_match.ts');
+    await ensureClientLineup();
+    const m = await retryImportOnce(() => import('./client_match.ts'));
     m.registerClientMatch(__cliCtx);
   });
 }
@@ -3789,7 +3832,7 @@ function loadLazyModule<T = any>(
   if (existing) return Promise.resolve(existing);
   const cached = _lazyModCache.get(key);
   if (cached) return cached;
-  const p = loader()
+  const p = retryImportOnce(loader)
     .then(() => {
       const mod = getter();
       if (!mod) throw new Error(errMsg);

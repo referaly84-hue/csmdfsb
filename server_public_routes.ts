@@ -961,7 +961,22 @@ __srvCtx.app.get("/api/awards/round", async (req: any, res: any) => {
   }
   const teamsMap = Object.fromEntries(__srvCtx.db.teams.map((t: any) => [t.id, __srvCtx.pubTeam(t, isAdmin)]));
   const forceRefresh = isAdmin && req.query.refresh === "1";
-  const teamOfRound = await __srvCtx.ensureRoundAwardsWithAI(requestedRound, comp, compFx, matchesMap, teamsMap, { force: forceRefresh });
+  let teamOfRound: any;
+  if (forceRefresh) {
+    teamOfRound = await __srvCtx.ensureRoundAwardsWithAI(requestedRound, comp, compFx, matchesMap, teamsMap, { force: true });
+  } else {
+    teamOfRound = __srvCtx.buildTeamOfRound(requestedRound, comp, compFx, matchesMap, teamsMap);
+    if (roundFx.length > 0 && teamOfRound?.selectionSource !== "ai" && __srvCtx.provList().length > 0) {
+      void __srvCtx.ensureRoundAwardsWithAI(requestedRound, comp, compFx, matchesMap, teamsMap, { force: false }).catch((e: any) => {
+        console.warn(`[GET /api/awards/round bg AI ${comp} ${requestedRound}]:`, e?.message || e);
+      });
+      teamOfRound = {
+        ...teamOfRound,
+        selectionSource: "pending_ai",
+        aiNotice: "Нейросеть формирует награды тура в фоне — нажмите «Обновить» через несколько секунд."
+      };
+    }
+  }
   const torStats = await __srvCtx.getTeamOfRoundStatsForComp(comp);
   if (Array.isArray(teamOfRound?.starters)) {
     teamOfRound.starters = teamOfRound.starters.map((p: any) => ({

@@ -787,6 +787,11 @@ async function pgLeaders(app: any, reqTab?: any, reqComp?: any) {
     const torLeaders = Array.isArray(rData.topAppearanceLeaders) ? rData.topAppearanceLeaders : [];
     const aiNoticeHtml = tor?.selectionSource === 'no_key'
       ? `<div class="panel" style="margin-bottom:12px;padding:10px 14px;background:#fffbeb;border-color:#fde68a;color:#92400e;font-size:13px">${__cliCtx.e(tor.aiNotice || 'Для выбора тренера, игрока и сборной тура нейросетью задайте GEMINI_API_KEY в Settings > Secrets.')}</div>`
+      : tor?.selectionSource === 'pending_ai'
+        ? `<div class="panel" style="margin-bottom:12px;padding:10px 14px;background:#eff6ff;border-color:#bfdbfe;color:#1e40af;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <span>⏳ ${__cliCtx.e(tor.aiNotice || 'Нейросеть формирует награды тура в фоне — попробуйте обновить через несколько секунд.')}</span>
+            <button type="button" class="btn sm alt" data-sel-round="${__cliCtx.e(rData.selectedRound)}">Обновить</button>
+          </div>`
       : tor?.selectionSource === 'error'
         ? `<div class="panel" style="margin-bottom:12px;padding:10px 14px;background:#fef2f2;border-color:#fecaca;color:#991b1b;font-size:13px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <span>Не удалось получить выбор нейросети: ${__cliCtx.e(tor.aiError || 'ошибка запроса')}.</span>
