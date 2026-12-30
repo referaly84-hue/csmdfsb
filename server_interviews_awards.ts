@@ -1862,6 +1862,67 @@ ${playerLines.join("\n")}`;
 
       const expectedCount = Math.min(11, data.all.length);
       const hasAnyGkInPool = data.all.some((p: any) => awardPosBucket(p.pos) === "gk");
+      const scoreCand = (p: any) =>
+        (p.g || 0) * 2 + (p.a || 0) * 1.5 + (p.sv || 0) * 0.25 + (p.tk || 0) * 0.2 + (p.rating || 0);
+      const minAcceptableAi = Math.max(7, expectedCount - 3);
+      if (validatedStarters.length >= minAcceptableAi && (validatedStarters.length < expectedCount || (hasAnyGkInPool && !hasGk))) {
+        const sortedPool = [...data.all].sort((a: any, b: any) => scoreCand(b) - scoreCand(a));
+        if (hasAnyGkInPool && !hasGk) {
+          const bestGk = sortedPool.find((p: any) => {
+            const pid = String(p.pid || p.playerId);
+            return !usedPids.has(pid) && awardPosBucket(p.pos) === "gk";
+          });
+          if (bestGk) {
+            const gkPid = String(bestGk.pid || bestGk.playerId);
+            if (validatedStarters.length >= expectedCount) {
+              validatedStarters.pop();
+            }
+            usedPids.add(gkPid);
+            validatedStarters.unshift({
+              playerId: gkPid,
+              slotPos: "ВР",
+              reason: "Уверенный матч в воротах по итогам тура."
+            });
+            hasGk = true;
+          }
+        }
+        const targetByBucket: Record<"def" | "mid" | "fwd", { target: number; defaultSlot: string }> = {
+          def: { target: 4, defaultSlot: "ЦЗ" },
+          mid: { target: 3, defaultSlot: "ЦП" },
+          fwd: { target: 3, defaultSlot: "ЦФ" }
+        };
+        while (validatedStarters.length < expectedCount) {
+          const curDef = validatedStarters.filter((s) => awardPosBucket(s.slotPos) === "def").length;
+          const curMid = validatedStarters.filter((s) => awardPosBucket(s.slotPos) === "mid").length;
+          const curFwd = validatedStarters.filter((s) => awardPosBucket(s.slotPos) === "fwd").length;
+          const deficits: Array<{ b: "def" | "mid" | "fwd"; gap: number }> = [
+            { b: "def" as const, gap: targetByBucket.def.target - curDef },
+            { b: "mid" as const, gap: targetByBucket.mid.target - curMid },
+            { b: "fwd" as const, gap: targetByBucket.fwd.target - curFwd }
+          ];
+          deficits.sort((x, y) => y.gap - x.gap);
+          const wantedBucket = deficits[0].b;
+          const pick =
+            sortedPool.find((p: any) => {
+              const pid = String(p.pid || p.playerId);
+              return !usedPids.has(pid) && awardPosBucket(p.pos) === wantedBucket;
+            }) ||
+            sortedPool.find((p: any) => {
+              const pid = String(p.pid || p.playerId);
+              return !usedPids.has(pid) && (!hasGk || awardPosBucket(p.pos) !== "gk");
+            });
+          if (!pick) break;
+          const pickPid = String(pick.pid || pick.playerId);
+          const rawSlot = awardNormPos(pick.pos || targetByBucket[wantedBucket].defaultSlot);
+          const slotPos = (VALID_SLOTS.has(rawSlot) && rawSlot !== "ВР") ? rawSlot : targetByBucket[wantedBucket].defaultSlot;
+          usedPids.add(pickPid);
+          validatedStarters.push({
+            playerId: pickPid,
+            slotPos,
+            reason: "Стабильный и полезный матч по итогам тура."
+          });
+        }
+      }
       if (validatedStarters.length < expectedCount || (hasAnyGkInPool && !hasGk)) {
         throw new Error(`Нейросеть вернула неполный состав сборной тура (${validatedStarters.length}/${expectedCount}).`);
       }

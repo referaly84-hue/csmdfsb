@@ -2316,6 +2316,7 @@ let botPollActive = false;
 let botPollStopped = false;
 let botSyncInProgress = false;
 let botLast409WarnAt = 0;
+let botConsecutive409Count = 0;
 
 function resolvePersonalBotToken(): string {
   return String(__srvCtx.channelsCtrl?.resolveChannelCredentials?.("personal_bot")?.token || tgToken() || "").trim();
@@ -2500,18 +2501,24 @@ async function pollTelegramBotOnce() {
     if (!resp.ok || !data?.ok) {
       const desc = String(data?.description || `HTTP ${resp.status}`);
       if (resp.status === 409 || /webhook|terminated by other getUpdates/i.test(desc)) {
+        botConsecutive409Count = Math.min(10, botConsecutive409Count + 1);
+        const backoffMs = [60000, 180000, 300000, 600000][Math.min(botConsecutive409Count - 1, 3)];
         const now = Date.now();
-        if (now - botLast409WarnAt > 300000) {
+        if (now - botLast409WarnAt > 900000) {
           botLast409WarnAt = now;
-          console.warn(`[Telegram Bot Polling] 409 Conflict (${desc}) — пауза 60с.`);
+          const hint = /webhook/i.test(desc)
+            ? "У бота активен webhook — polling поставлен на паузу."
+            : "Другой процесс/сервер (второй PM2, локальный/тестовый запуск или сторонний сервис) уже опрашивает этот токен.";
+          console.warn(`[Telegram Bot Polling] 409 Conflict (${hint}) — повтор через ${Math.round(backoffMs / 1000)}с.`);
         }
-        return { delayMs: 60000 };
+        return { delayMs: backoffMs };
       }
       if (resp.status === 401 || resp.status === 404) {
         return { delayMs: 60000 };
       }
       return { delayMs: 5000 };
     }
+    botConsecutive409Count = 0;
     const updates = Array.isArray(data.result) ? data.result : [];
     if (updates.length) {
       const skipStaleBeforeSec = hasOffset ? undefined : Math.floor(Date.now() / 1000) - 600;
@@ -3149,6 +3156,7 @@ __srvCtx.app.post("/api/admin/telegram/unbind-services", __srvCtx.admin, async (
     if (r.ok) {
       actionsApplied.push(doDropPending ? "Webhook удалён и очередь старых сообщений очищена" : "Webhook удалён");
       botLast409WarnAt = 0;
+      botConsecutive409Count = 0;
     } else {
       errors.push(`deleteWebhook: ${r.description}`);
     }
