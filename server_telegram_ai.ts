@@ -1794,6 +1794,31 @@ async function sendTelegramDirectMessage(token: string, chatId: string, rawText:
   }
   return { ok: true };
 }
+
+const LEGACY_MANYBOT_MENU_RE = /^(?:send new post to subscribers|custom commands|form replies|settings|help|tutorials)$/i;
+
+async function removeTelegramReplyKeyboard(token: string, chatId: string): Promise<boolean> {
+  if (!token || !chatId || !/^-?\d{4,20}$/.test(String(chatId))) return false;
+  try {
+    const sendRes = await callTelegramBotMethod(token, "sendMessage", {
+      chat_id: chatId,
+      text: "Обновляю меню…",
+      disable_notification: true,
+      reply_markup: { remove_keyboard: true }
+    });
+    const msgId = sendRes?.result?.message_id;
+    if (sendRes?.ok && msgId) {
+      await callTelegramBotMethod(token, "deleteMessage", {
+        chat_id: chatId,
+        message_id: msgId
+      }).catch(() => {});
+      return true;
+    }
+    return Boolean(sendRes?.ok);
+  } catch {
+    return false;
+  }
+}
 __srvCtx.app.get("/api/admin/telegram/recipients", __srvCtx.admin, (_req: any, res: any) => {
   const recipients = buildTelegramRecipientsList();
   const linkedTeamIds = new Set(recipients.map((r) => r.teamId).filter(Boolean));
@@ -2410,6 +2435,9 @@ async function processIncomingTelegramUpdates(
 
         if (replyPayload) {
           try {
+            if (token && invokedCmd === "start" && !opts?.sendReply) {
+              await removeTelegramReplyKeyboard(token, msgChatId);
+            }
             const replyRes = opts?.sendReply
               ? await opts.sendReply(msgChatId, replyPayload.text)
               : (token ? await sendTelegramDirectMessage(token, msgChatId, replyPayload.text, replyPayload.parseMode, replyPayload.replyMarkup) : { ok: false });
@@ -2420,6 +2448,17 @@ async function processIncomingTelegramUpdates(
             console.warn(`[Telegram /${invokedCmd} reply]:`, err?.message || err);
           }
         }
+      }
+    } else if (isPrivate && token && !opts?.sendReply && LEGACY_MANYBOT_MENU_RE.test(msgText) && /^-?\d{4,20}$/.test(msgChatId) && !rawMsg?.from?.is_bot) {
+      const msgDateSec = Number(rawMsg?.date || 0);
+      const isStale = Boolean(
+        opts?.skipStaleBeforeSec &&
+        Number.isFinite(msgDateSec) &&
+        msgDateSec > 0 &&
+        msgDateSec < opts.skipStaleBeforeSec
+      );
+      if (!isStale) {
+        await removeTelegramReplyKeyboard(token, msgChatId);
       }
     }
   }
@@ -3156,6 +3195,20 @@ __srvCtx.app.post("/api/admin/telegram/unbind-services", __srvCtx.admin, async (
       actionsApplied.push("Кнопка меню в чате сброшена на стандартную");
     } else {
       errors.push(`setChatMenuButton: ${r.description}`);
+    }
+    if (resolved.isActiveServerToken || Boolean(b.removeReplyKeyboard)) {
+      const recipients = buildTelegramRecipientsList()
+        .filter((u: any) => !u.blockedBot && /^\d{4,20}$/.test(String(u.tgId || "")))
+        .slice(0, 100);
+      let clearedCount = 0;
+      for (let idx = 0; idx < recipients.length; idx++) {
+        const ok = await removeTelegramReplyKeyboard(token, String(recipients[idx].tgId));
+        if (ok) clearedCount++;
+        if (idx < recipients.length - 1) await __srvCtx.sleep(60);
+      }
+      if (clearedCount > 0) {
+        actionsApplied.push(`Удалена старая нижняя клавиатура в ${clearedCount} чатах`);
+      }
     }
   }
 
