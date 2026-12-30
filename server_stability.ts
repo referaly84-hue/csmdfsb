@@ -334,11 +334,17 @@ export function createStabilityController(ctx: StabilityContext) {
       if (!fs.existsSync(incidentsFile)) return;
       const parsed = JSON.parse(fs.readFileSync(incidentsFile, "utf8"));
       if (Array.isArray(parsed?.incidents)) {
-        incidents = parsed.incidents.slice(0, MAX_INCIDENTS);
         let dirty = false;
-        for (const inc of incidents) {
+        const filtered: StabilityIncident[] = [];
+        for (const inc of parsed.incidents.slice(0, MAX_INCIDENTS)) {
           if (reclassifyIncidentIfNeeded(inc)) dirty = true;
+          if (inc?.source === "generation" && inc?.category === "ai_temporary_cooldown") {
+            dirty = true;
+            continue;
+          }
+          filtered.push(inc);
         }
+        incidents = filtered;
         if (dirty) saveDiskIncidentsSoon();
       }
     } catch (err: any) {
@@ -665,8 +671,6 @@ export function createStabilityController(ctx: StabilityContext) {
     systemUnready?: boolean;
     temporaryCooldown?: boolean;
   }) {
-    metrics.generation.failed++;
-    metrics.generation.lastErrorAt = Date.now();
     const f = opts.fixture;
     const matchLabel = f ? `${ctx.tn(f.home)} — ${ctx.tn(f.away)}` : "Неизвестный матч";
     const comp = f ? ctx.compName(f.comp) : "";
@@ -674,42 +678,37 @@ export function createStabilityController(ctx: StabilityContext) {
     const isSquadMissing = Boolean(opts.systemUnready || SQUAD_MISSING_RE.test(combinedText));
     const isAllBlocked = !isSquadMissing && Boolean(opts.allProvidersBlocked);
     const isTempCooldown = !isSquadMissing && !isAllBlocked && Boolean(opts.temporaryCooldown || (TEMP_AI_RE.test(combinedText) && !QUOTA_AUTH_RE.test(combinedText)));
-    const isQuotaOrAuth = !isSquadMissing && !isAllBlocked && !isTempCooldown && Boolean(opts.quotaOrAuth || QUOTA_AUTH_RE.test(combinedText));
+    if (isTempCooldown) return;
+    const isQuotaOrAuth = !isSquadMissing && !isAllBlocked && Boolean(opts.quotaOrAuth || QUOTA_AUTH_RE.test(combinedText));
 
+    metrics.generation.failed++;
+    metrics.generation.lastErrorAt = Date.now();
     if (isAllBlocked) metrics.generation.authBlockedCount++;
 
     const sev: IncidentSeverity = isSquadMissing
       ? "warn"
       : isAllBlocked
         ? "critical"
-        : isTempCooldown
-          ? "warn"
-          : "error";
+        : "error";
     const category = isSquadMissing
       ? "squad_missing_players"
       : isAllBlocked
         ? "all_ai_keys_blocked"
-        : isTempCooldown
-          ? "ai_temporary_cooldown"
-          : isQuotaOrAuth
-            ? "ai_quota_or_auth"
-            : "generation_failed";
+        : isQuotaOrAuth
+          ? "ai_quota_or_auth"
+          : "generation_failed";
     const title = isSquadMissing
       ? `Недостаточно игроков для матча: ${matchLabel}`
       : isAllBlocked
         ? "Все ключи нейросети заблокированы"
-        : isTempCooldown
-          ? `Временная пауза ИИ: ${matchLabel}`
-          : isQuotaOrAuth
-            ? `Квота / доступ к ИИ: ${matchLabel}`
-            : `Сбой генерации матча: ${matchLabel}`;
+        : isQuotaOrAuth
+          ? `Квота / доступ к ИИ: ${matchLabel}`
+          : `Сбой генерации матча: ${matchLabel}`;
     const fpPrefix = isSquadMissing
       ? "gen:squad"
-      : isTempCooldown
-        ? "gen:cooldown"
-        : isQuotaOrAuth
-          ? "gen:quota"
-          : "gen:fail";
+      : isQuotaOrAuth
+        ? "gen:quota"
+        : "gen:fail";
     recordIncident({
       severity: sev,
       source: "generation",
